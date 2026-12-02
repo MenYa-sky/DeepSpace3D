@@ -1,0 +1,17 @@
+/.cache/
+/.venv/
+/datasets/samples/*
+!/datasets/samples/README.md
+/outputs/
+/tools/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+Thumbs.db
+/.codex/
+/AGENTS.md
+/Agent执行约束.md

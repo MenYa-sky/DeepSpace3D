@@ -1,0 +1,1035 @@
+"""Build, preview and export reusable 3D nebula scenes."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from concurrent.futures import CancelledError
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from functools import partial
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import threading
+import time
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from .astro_catalog import (
+    GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaCatalogCache, GaiaCone, HipparcosCatalogCache,
+    _scale_wcs, check_cancelled, query_gaia_dr3_cone, query_hipparcos_cone, resolve_target_hint, solve_image_wcs,
+)
+from .camera_paths import (
+    CAMERA_TEMPLATES,
+    _crop_camera_path,
+    build_camera_template,
+    build_interstellar_flythrough_path,
+    build_isolated_orbit_path,
+    estimate_luminous_focus,
+    estimate_salient_focus,
+    estimate_secondary_focus,
+    resolve_focus_points,
+    validate_focus_bows,
+)
+from .contracts import CameraPath, CameraPose, SceneImageSet, StarField, default_camera_z
+from .hd_cloud import HdCloudConfig, HdNebulaCloud, build_hd_nebula_cloud
+from .hardware import gpu_vram_gb
+from .io_loader import _find_layer, load_image_rgb_float32
+from .nebula_depth import LocalEdit, NebulaDepthConfig
+from .presets import TARGET_PROFILES, TARGET_TYPES, PostProcessConfig, _project_focus_uv, apply_post_process, detect_target_type
+from .renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
+from .renderers.wgpu_volume_renderer import VolumeRenderConfig, WgpuVolumeRenderer
+from .star_separation import (
+    SeparatedScene, StarSeparationConfig, StarSpriteAtlas, augment_surrounding_starfield, extract_star_sprite_atlas,
+    separate_stars_and_nebula,
+)
+from .video_export import VideoWriter, _crop_fractions, resolve_output_dimensions, transcode_share_video
+from .volume_grid import NebulaVolume, VolumeGridConfig, build_nebula_volume
+
+_ROOT = Path(__file__).resolve().parents[2]
+_CACHE = _ROOT / ".cache" / "poc13"
+_HD_CACHE = _ROOT / ".cache" / "hd-cloud"
+_LOG = logging.getLogger(__name__)
+_LUMA_BT709 = np.array([[0.2126, 0.7152, 0.0722]], dtype=np.float32)
+_MAX_VOLUME_WORKING_EDGE = 2400
+_DEFAULT_PREVIEW_EDGE = 720
+Progress = Callable[[int, int, str], None]
+
+
+def _hd_working_edge() -> int:
+    """Cap the HD texture budget, optionally lower it for a test or preview build."""
+    cap = int(os.getenv("DEEPSPACE3D_HD_WORKING_EDGE", "3200"))
+    if cap < 1:
+        raise ValueError("DEEPSPACE3D_HD_WORKING_EDGE must be positive")
+    if cap <= _MAX_VOLUME_WORKING_EDGE:
+        return cap
+    return min(cap, 3200) if (gpu_vram_gb() or 0) >= 8 else _MAX_VOLUME_WORKING_EDGE
+
+
+@dataclass(frozen=True)
+class VolumeSceneConfig:
+    sample_path: Path
+    starless_path: Path | None = None
+    stars_path: Path | None = None
+    volume_mode: str = "auto"
+    grid_long_edge: int = 384
+    depth_slices: int = 96
+    use_gaia: bool = True
+    prefer_starnet: bool = False
+    seed: int = 42
+    engine: str = "hd_cloud"
+    depth_range: float = 0.85
+    cloud_thickness: float = 0.24
+    depth_samples: int = 16
+    local_edits: tuple[LocalEdit, ...] = ()
+    discover_sample_layers: bool = True
+    target_type: str = "auto"
+    astrometry_hint: str | None = None
+    depth_map_path: Path | None = None
+    thickness_map_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.astrometry_hint is not None and not isinstance(self.astrometry_hint, str):
+            raise ValueError("astrometry_hint must be a string")
+        if self.target_type not in TARGET_TYPES:
+            raise ValueError(f"Unknown target type: {self.target_type!r}")
+
+
+@dataclass(frozen=True)
+class CameraExportConfig:
+    """Focus uses nominal-plane coordinates. output_width selects the output long edge."""
+
+    camera_mode: str = "cinematic"
+    dolly_fraction: float = 0.46
+    orbit_deg: float = 14.0
+    focus_xy: tuple[float, float] | None = None
+    duration_sec: float = 10.0
+    fps: int = 30
+    output_width: int = 1920
+    out_dir: Path = Path("outputs/ui_exports")
+    focus_b_xy: tuple[float, float] | None = None
+    aspect_preset: str = "original"
+    also_export_1080p: bool = False
+    post_process: PostProcessConfig = field(default_factory=PostProcessConfig)
+    focus_points: tuple[tuple[float, float], ...] = ()
+    focus_arc_bows: tuple[float, ...] = ()
+
+    def __post_init__(self) -> None:
+        validate_focus_bows(self.focus_arc_bows)
+        if len(self.focus_points) > 6 or any(
+            len(p) != 2 or not all(map(math.isfinite, p)) for p in self.focus_points
+        ):
+            raise ValueError("巡航最多支持 6 个兴趣点，每个点须有两个有限坐标")
+
+
+@dataclass(frozen=True)
+class PreparedVolumeScene:
+    sample_name: str
+    reference_preview: np.ndarray
+    volume: NebulaVolume | HdNebulaCloud
+    stars: StarField
+    auto_focus_xy: tuple[float, float]
+    wcs_solver: str | None
+    gaia_matched_stars: int
+    build_volume_sec: float
+    aspect: float
+    _native_photometry: bool = False
+    _sample_dir: Path | None = None
+    _input_paths: tuple[Path, ...] = ()
+    sprites: StarSpriteAtlas | None = None
+    hipparcos_matched_stars: int = 0
+    auto_focus_b_xy: tuple[float, float] = (0.0, 0.0)
+    starless_working: np.ndarray | None = None
+    star_peak_xy: np.ndarray | None = None
+    depth_config: NebulaDepthConfig | None = None
+    hd_config: HdCloudConfig | None = None
+    resolved_target_type: str = "emission"
+    depth_input: np.ndarray | None = None
+    thickness_input: np.ndarray | None = None
+    stars_image: np.ndarray | None = None
+    gaia_requested: bool = False
+    single_image: bool = False
+    residual_star_count: int = 0
+
+    @property
+    def engine(self) -> str:
+        return "hd_cloud" if isinstance(self.volume, HdNebulaCloud) else "volume_r5"
+
+    @property
+    def sprite_count(self) -> int:
+        return 0 if self.sprites is None else len(self.sprites.star_indices)
+
+
+def _rgb8(rgb: np.ndarray) -> np.ndarray:
+    return np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
+def _srgb_to_linear(rgb: np.ndarray) -> np.ndarray:
+    return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055)**2.4)
+
+
+_LINEAR_RGB8 = _srgb_to_linear(np.arange(256, dtype=np.float32) / 255.0)
+
+
+def _build_stage(done: int, stage: str, on_progress: Progress | None, cancel_event: threading.Event | None) -> None:
+    if on_progress:
+        on_progress(done, 4, stage)
+    check_cancelled(cancel_event)
+
+
+def _volume_star_config(
+    image_set: SceneImageSet, grid: VolumeGridConfig | HdCloudConfig, use_gaia: bool, prefer_starnet: bool,
+    astrometry_hint: str | None = None, on_progress: Progress | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[StarSeparationConfig, str | None]:
+    check_cancelled(cancel_event)
+    hd = isinstance(grid, HdCloudConfig)
+    task_cache = _HD_CACHE if hd else _CACHE
+    config = StarSeparationConfig(
+        fov_y_deg=grid.fov_y_deg, seed=grid.seed, prefer_starnet=prefer_starnet,
+        starnet_cache_dir=task_cache / "starnet", min_parallax_snr=1.5 if hd else 3.0,
+        deeper_starfield=hd,
+    )
+    if not use_gaia or image_set.source_path is None:
+        return config, None
+    solver = None
+    _build_stage(0, "astap", on_progress, cancel_event)
+    try:
+        path = Path(image_set.source_path)
+        hint = (astrometry_hint or "").strip()
+        if hint:
+            center = resolve_target_hint(hint)
+        else:
+            center = resolve_target_hint(path.stem) or resolve_target_hint(path.parent.name)
+        solution = solve_image_wcs(
+            path, cache_dir=task_cache / "astap", cancel_event=cancel_event, hint_is_manual=bool(hint and center),
+            **({"ra_hint_deg": center[0], "dec_hint_deg": center[1]} if center else {}),
+            read_cache_dirs=(_ROOT / ".cache" / "astap", _CACHE / "astap"),
+        )
+        check_cancelled(cancel_event)
+        if solution is None:
+            _LOG.warning("No offline WCS solution. Using estimated star depths.")
+            return config, None
+        solver = solution.solver
+        wcs = _scale_wcs(solution.wcs, solution.wcs.pixel_shape, (image_set.width, image_set.height))
+        cone = GaiaCone(solution.ra_center_deg, solution.dec_center_deg, solution.fov_radius_deg * 1.05)
+        _build_stage(1, "gaia", on_progress, cancel_event)
+        cache = GaiaCatalogCache(_ROOT / ".cache" / "gaia")
+        sources = cache.load(cone)
+        if sources is None:
+            sources = GaiaCatalogCache(task_cache / "gaia").load(cone)
+        if sources is None:
+            # Older runs cached the exact image cone, which already covers the footprint.
+            sources = cache.load(GaiaCone(
+                solution.ra_center_deg, solution.dec_center_deg, solution.fov_radius_deg,
+            ))
+    except CancelledError:
+        raise
+    except Exception as exc:
+        detail = (str(exc).splitlines() or [type(exc).__name__])[0][:160]
+        _LOG.warning("Astrometry unavailable (%s). Using estimated star depths.", detail)
+        return config, solver
+    if sources is None:
+        try:
+            sources = query_gaia_dr3_cone(cone, cache=cache, cancel_event=cancel_event)
+        except CancelledError:
+            raise
+        except Exception as exc:
+            _LOG.warning("Gaia DR3 unavailable (%s)", type(exc).__name__)
+    hipparcos = None
+    if hd:
+        check_cancelled(cancel_event)
+        try:
+            hipparcos = query_hipparcos_cone(cone, cache=HipparcosCatalogCache(task_cache / "hipparcos"),
+                                            cancel_event=cancel_event)
+        except OSError as exc:
+            _LOG.warning("Hipparcos cache unavailable (%s)", type(exc).__name__)
+    return replace(config, gaia_wcs=wcs, gaia_sources=sources, hipparcos_sources=hipparcos), solver
+
+
+def _volume_source_paths(path: Path) -> tuple[Path, Path | None, Path | None]:
+    if not path.is_dir():
+        return path, None, None
+    source = _find_layer(path, "composite")
+    if source is None:
+        raise FileNotFoundError(f"No composite image found in {path}")
+    return source, _find_layer(path, "starless"), _find_layer(path, "stars")
+
+
+def _reconstruct_volume(
+    image_set: SceneImageSet,
+    reference: np.ndarray,
+    grid: VolumeGridConfig,
+    *,
+    use_gaia: bool,
+    prefer_starnet: bool = False,
+    astrometry_hint: str | None = None,
+    on_progress: Progress | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[PreparedVolumeScene, int]:
+    star_config, solver = _volume_star_config(image_set, grid, use_gaia, prefer_starnet, astrometry_hint,
+                                            on_progress, cancel_event)
+    _build_stage(2, "separate", on_progress, cancel_event)
+    layers = separate_stars_and_nebula(image_set, star_config)
+    check_cancelled(cancel_event)
+    focus_xy = estimate_salient_focus(layers.starless)
+    _build_stage(3, "reconstruct", on_progress, cancel_event)
+    start = time.perf_counter()
+    volume = build_nebula_volume(layers.starless, grid)
+    build_sec = time.perf_counter() - start
+    native_photometry = max(reference.shape[:2]) > max(image_set.width, image_set.height)
+    if native_photometry:
+        _build_stage(3, "detail", on_progress, cancel_event)
+        volume = _lift_photo_detail(volume, reference, image_set.composite, layers.starless)
+    matched = int(np.count_nonzero(layers.stars.source_codes == GAIA_DR3_DEPTH_SOURCE))
+    scene = PreparedVolumeScene(
+        image_set.name, reference, volume, layers.stars, focus_xy, solver, matched, build_sec,
+        volume.aspect, _native_photometry=native_photometry,
+        auto_focus_b_xy=estimate_secondary_focus(layers.starless, focus_xy),
+    )
+    return scene, len(star_config.gaia_sources or ())
+
+
+def _reflection_star_depths(cloud: HdNebulaCloud, stars: StarField, xy: np.ndarray) -> StarField:
+    """Keep luminous cluster members with their dust, preserving home photometry."""
+    x, y = np.rint(xy).astype(np.intp).T
+    home = default_camera_z(cloud.fov_y_deg)
+    old_z = stars.positions[:, 2]
+    sigma_px = stars.radii * len(cloud.main_depth) / (8 * (1 - old_z / home))
+    flux = stars.intensities * sigma_px**2
+    membership = np.clip((flux - 0.6) / 2.8, 0.0, 1.0)
+    membership = membership**2 * (3.0 - 2.0 * membership)
+    surface = cloud.front_depth[y, x]
+    # Compress unrelated foreground extremes, then anchor the luminous members.
+    offset = old_z - surface
+    foreground = 0.55 * np.tanh(np.maximum(offset, 0.0) / 0.55)
+    z = surface + (1.0 - membership) * (np.minimum(offset, 0.0) + foreground)
+    ratio = (home - z) / (home - old_z)
+    positions = np.column_stack((stars.positions[:, :2] * ratio[:, None], z))
+    return replace(stars, positions=positions, radii=stars.radii * ratio)
+
+
+def _lift_star_layers(layers: SeparatedScene, photo: np.ndarray) -> SeparatedScene:
+    """Transfer the measured PSFs onto the finer grid, keeping native cloud detail outside them."""
+    h, w = photo.shape[:2]
+    signal = layers.stars_rgb.max(axis=2)
+    footprint = cv2.dilate(signal, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    mask = np.clip(cv2.resize(footprint, (w, h), interpolation=cv2.INTER_LINEAR) / .035, 0, 1)
+    # Interpolate the measured sky through each PSF without cubic ringing.
+    sky = cv2.GaussianBlur(layers.starless, (0, 0), 1)
+    sky = cv2.resize(sky, (w, h), interpolation=cv2.INTER_LINEAR)
+    stellar = np.maximum(photo - sky, 0) * mask[..., None]
+    scale_x, scale_y = w / signal.shape[1], h / signal.shape[0]
+    xy = (layers.peak_xy + 0.5) * np.array((scale_x, scale_y)) - 0.5
+    positions = layers.stars.positions.copy()
+    positions[:, 0] *= scale_x / scale_y
+    return replace(layers, starless=photo - stellar, stars_rgb=stellar, peak_xy=xy.astype(np.float32),
+                   stars=replace(layers.stars, positions=positions))
+
+
+def _reconstruct_hd_cloud(
+    image_set: SceneImageSet, reference: np.ndarray, config: HdCloudConfig, *,
+    use_gaia: bool, prefer_starnet: bool = False, on_progress: Progress | None = None,
+    local_edits: Sequence[LocalEdit] = (), depth_preset: str = "auto",
+    astrometry_hint: str | None = None, depth_input: np.ndarray | None = None, thickness_input: np.ndarray | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[PreparedVolumeScene, int]:
+    # The PSF detector and its inpainting kernels are calibrated in pixels.
+    # Keep their angular footprint stable while retaining the finer photo for
+    # both the cloud texture and photographic star cutouts.
+    detection = image_set
+    size = (image_set.width, image_set.height)
+    scale = max(size) / _MAX_VOLUME_WORKING_EDGE
+    # Reflection clusters need native centroids to keep resolved companions
+    # separate from knots in the saturated primary's halo.
+    if scale > 1 and depth_preset != "reflection" and image_set.starless is None and image_set.stars is None:
+        detector_size = tuple(max(1, round(axis / scale)) for axis in size)
+        detection = replace(image_set, composite=cv2.resize(image_set.composite, detector_size,
+                                                             interpolation=cv2.INTER_AREA))
+    star_config, solver = _volume_star_config(detection, config, use_gaia, prefer_starnet, astrometry_hint,
+                                               on_progress, cancel_event)
+    _build_stage(2, "separate", on_progress, cancel_event)
+    layers = separate_stars_and_nebula(detection, star_config)
+    check_cancelled(cancel_event)
+    if detection is not image_set:
+        layers = _lift_star_layers(layers, image_set.composite)
+    check_cancelled(cancel_event)
+    focus = (estimate_luminous_focus(layers.starless) if depth_preset in ("galaxy", "remnant")
+             else estimate_salient_focus(layers.starless))
+    _build_stage(3, "reconstruct", on_progress, cancel_event)
+    started = time.perf_counter()
+    depth_config = NebulaDepthConfig(preset=depth_preset, depth_range=config.depth_range)
+    stars = layers.stars
+    tile_size = 2 * round(32 * max(1.0, scale)) + 1
+    # More resolved PSFs need wide cutouts rather than 17px compact cores.
+    wide_cutouts = 1536 if scale > 1 else 384
+    sprites = extract_star_sprite_atlas(layers.stars_rgb, layers.peak_xy, stars, tile_size=tile_size,
+                                        max_sprites=wide_cutouts, fov_y_deg=config.fov_y_deg, compact_tiles=True)
+    starless = layers.starless
+    stars_image = layers.stars_rgb
+    if image_set.starless is None and image_set.stars is None:
+        starless = np.minimum(starless + sprites.uncaptured_halo, image_set.composite)
+        stars_image = image_set.composite - starless
+    sprites = replace(sprites, uncaptured_halo=None)
+    check_cancelled(cancel_event)
+    cloud = build_hd_nebula_cloud(
+        starless, star_xy=layers.peak_xy, config=config, depth_config=depth_config, local_edits=local_edits,
+        depth_input=depth_input, thickness_input=thickness_input,
+    )
+    if depth_preset == "reflection":
+        stars = _reflection_star_depths(cloud, stars, layers.peak_xy)
+        ids = sprites.star_indices
+        sprites = replace(sprites, positions=stars.positions[ids],
+                          half_sizes=sprites.half_sizes * (stars.radii[ids] / layers.stars.radii[ids]))
+    scene = PreparedVolumeScene(
+        image_set.name, reference, cloud, stars, focus, solver,
+        int(np.count_nonzero(stars.source_codes == GAIA_DR3_DEPTH_SOURCE)),
+        time.perf_counter() - started, cloud.aspect, sprites=sprites,
+        hipparcos_matched_stars=int(np.count_nonzero(stars.source_codes == HIPPARCOS_DEPTH_SOURCE)),
+        auto_focus_b_xy=estimate_secondary_focus(layers.starless, focus),
+        depth_input=depth_input, thickness_input=thickness_input, stars_image=_rgb8(stars_image),
+        starless_working=starless, star_peak_xy=layers.peak_xy, depth_config=depth_config, hd_config=config,
+    )
+    return scene, len(star_config.gaia_sources or ())
+
+
+def prepare_volume_scene(
+    cfg: VolumeSceneConfig, on_progress: Progress | None = None, cancel_event: threading.Event | None = None,
+) -> PreparedVolumeScene:
+    """Prepare CPU-side volume and stars. Progress receives completed, total and stage."""
+    if cfg.engine == "hd_cloud":
+        grid = HdCloudConfig(
+            depth_range=cfg.depth_range, cloud_thickness=cfg.cloud_thickness,
+            depth_samples=cfg.depth_samples, seed=cfg.seed,
+        )
+        reconstruct = partial(_reconstruct_hd_cloud, local_edits=cfg.local_edits)
+    elif cfg.engine == "volume_r5":
+        grid = VolumeGridConfig(
+            mode=cfg.volume_mode, grid_long_edge=cfg.grid_long_edge, depth_slices=cfg.depth_slices, seed=cfg.seed,
+        )
+        if cfg.depth_map_path or cfg.thickness_map_path:
+            raise ValueError("外部深度图与厚度图需要高清云层引擎")
+        reconstruct = _reconstruct_volume
+    else:
+        raise ValueError(f"Unknown engine: {cfg.engine!r}")
+    _build_stage(0, "load", on_progress, cancel_event)
+    path = Path(cfg.sample_path).expanduser().resolve()
+    source, sample_starless, sample_stars = _volume_source_paths(path)
+    working_edge = _hd_working_edge() if cfg.engine == "hd_cloud" else _MAX_VOLUME_WORKING_EDGE
+    composite = load_image_rgb_float32(source, max_dim=working_edge)
+    target = cfg.target_type
+    if target == "auto":
+        source_name = f"{source.name} {path.name}" if path != source else source.name
+        target = detect_target_type(composite, source_name)
+    if cfg.engine == "hd_cloud":
+        reconstruct = partial(reconstruct, depth_preset=TARGET_PROFILES[target].depth_preset)
+    height, width = composite.shape[:2]
+    layers = {}
+    input_paths = [source]
+    if not cfg.discover_sample_layers:
+        sample_starless = sample_stars = None
+    for name, layer in (
+        ("starless", cfg.starless_path or sample_starless), ("stars", cfg.stars_path or sample_stars),
+    ):
+        if layer is None:
+            continue
+        layer = Path(layer).expanduser().resolve()
+        rgb = load_image_rgb_float32(layer, max_dim=working_edge)
+        if rgb.shape != composite.shape:
+            shrinking = height <= rgb.shape[0] and width <= rgb.shape[1]
+            rgb = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA if shrinking else cv2.INTER_LINEAR)
+        layers[name] = rgb
+        input_paths.append(layer)
+    for field, map_path in (("depth_input", cfg.depth_map_path), ("thickness_input", cfg.thickness_map_path)):
+        if map_path is not None:
+            resolved = Path(map_path).expanduser().resolve()
+            plane = cv2.imdecode(np.fromfile(resolved, np.uint8), cv2.IMREAD_UNCHANGED)
+            if plane is None or plane.ndim != 2 or plane.dtype not in (np.uint8, np.uint16):
+                raise ValueError(f"需要 8 或 16 位灰度图：{resolved.name}")
+            normalized = plane.astype(np.float32) / np.iinfo(plane.dtype).max
+            resized = cv2.resize(normalized, (width, height), interpolation=cv2.INTER_LINEAR)
+            reconstruct = partial(reconstruct, **{field: resized})
+            input_paths.append(resolved)
+    images = SceneImageSet(path.name if path.is_dir() else path.stem, composite, source_path=str(source), **layers)
+    with Image.open(source) as photo:
+        photo.thumbnail((3840, 3840), Image.Resampling.LANCZOS)
+        reference = np.asarray(photo.convert("RGB"))
+    scene, _ = reconstruct(
+        images, reference, grid, use_gaia=cfg.use_gaia, prefer_starnet=cfg.prefer_starnet, astrometry_hint=cfg.astrometry_hint,
+        on_progress=on_progress, cancel_event=cancel_event,
+    )
+    check_cancelled(cancel_event)
+    scene = replace(
+        scene, resolved_target_type=target, gaia_requested=cfg.use_gaia, single_image=not layers,
+        residual_star_count=_count_residual_stars(scene.starless_working) if not layers else 0,
+        _sample_dir=path if path.is_dir() else None, _input_paths=tuple(input_paths),
+    )
+    _build_stage(4, "ready", on_progress, cancel_event)
+    return scene
+
+
+def apply_local_edits_to_scene(scene: PreparedVolumeScene, local_edits: Sequence[LocalEdit]) -> PreparedVolumeScene:
+    """Replace the HD cloud geometry using the complete set of edits."""
+    if not isinstance(scene.volume, HdNebulaCloud) or scene.starless_working is None:
+        raise ValueError("Local edits require a prepared HD cloud scene")
+    start = time.perf_counter()
+    cloud = build_hd_nebula_cloud(
+        scene.starless_working, star_xy=scene.star_peak_xy, depth_config=scene.depth_config,
+        depth_input=scene.depth_input, thickness_input=scene.thickness_input,
+        config=scene.hd_config, local_edits=tuple(local_edits), _photometry=scene.volume._photometry,
+    )
+    return replace(scene, volume=cloud, build_volume_sec=time.perf_counter() - start)
+
+
+def _count_residual_stars(rgb: np.ndarray | None) -> int:
+    if rgb is None:
+        return 0
+    # Compact high-contrast maxima with a closed falloff in every direction.
+    gray = cv2.GaussianBlur(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (0, 0), 1)
+    peaks = (gray - cv2.GaussianBlur(gray, (0, 0), 5) > 0.05) & (
+        gray == cv2.dilate(gray, np.ones((7, 7), np.uint8)))
+    y, x = np.nonzero(peaks)
+    ring = np.pad(gray, 5, mode="reflect")
+    surround = np.maximum.reduce([ring[y + 5 + dy, x + 5 + dx] for dx, dy in
+                                  ((5, 0), (-5, 0), (0, 5), (0, -5), (4, 3), (-4, 3), (4, -3), (-4, -3))])
+    candidates = np.zeros(gray.shape, np.uint8)
+    keep = gray[y, x] - surround > 0.06
+    candidates[y[keep], x[keep]] = 1
+    return cv2.connectedComponents(candidates)[0] - 1
+
+
+def inspect_scene_quality(scene: PreparedVolumeScene, metrics: dict | None = None) -> list[str]:
+    metrics = metrics or {}
+    warnings = []
+    if scene.gaia_requested and not scene.wcs_solver:
+        warnings.append("WCS 解析失败，已使用估算星深。可填写天体名或坐标后重新构建。")
+    psnr = metrics.get("first_frame_psnr_db")
+    if psnr is not None and psnr < 34:
+        warnings.append(f"首帧 PSNR 偏低（{psnr:.1f} dB）。")
+    if metrics.get("max_black_pixels_per_frame", 0) > 0:
+        warnings.append("导出画面存在纯黑像素，请检查边界与黑场。")
+    if scene.single_image and scene.stars.count < 5:
+        warnings.append("单图分离检测到的星点偏少，可导入恒星图。")
+    if scene.single_image and scene.residual_star_count >= max(3, scene.stars.count * 0.02):
+        warnings.append(f"无星图疑似残留 {scene.residual_star_count} 个亮星点。")
+    return warnings
+
+
+def export_intermediate_maps(scene: PreparedVolumeScene, out_dir: str | Path) -> dict[str, Path]:
+    cloud = scene.volume
+    if not isinstance(cloud, HdNebulaCloud) or scene.stars_image is None:
+        raise ValueError("请先构建高清云层场景")
+    directory = Path(out_dir).expanduser().resolve()
+    _check_video_output_dir(scene, directory)
+    cfg = scene.depth_config
+    planes = {
+        "starless": _rgb8(scene.starless_working), "stars": scene.stars_image,
+        "depth_map": 0.5 + cloud.edited_depth / max(cfg.depth_range, 1e-6),
+        "thickness_map": (cloud.edited_thickness - cfg.thickness_min) / max(cfg.thickness_max - cfg.thickness_min, 1e-6),
+        "dust_mask": cloud.dust_mask,
+    }
+    paths = {key: directory / f"{key}.png" for key in planes}
+    for path in paths.values():
+        if path.resolve() in scene._input_paths or path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
+            raise ValueError(f"中间图不能覆盖输入或链接文件：{path.name}")
+    directory.mkdir(parents=True, exist_ok=True)
+    for key, plane in planes.items():
+        if plane.ndim == 2:
+            plane = np.rint(np.clip(plane, 0, 1) * 65535).astype(np.uint16)
+        Image.fromarray(plane).save(paths[key])
+    return paths
+
+
+def _star_distance_view(scene: PreparedVolumeScene) -> np.ndarray:
+    height, width = scene.volume.main_depth.shape
+    frame = np.full((height, width, 3), (8, 12, 22), np.uint8)
+    stars = scene.stars
+    if stars.count:
+        z = stars.positions[:, 2]
+        far, near = np.percentile(z, (5, 95))
+        depth = np.clip((z - far) / max(near - far, 1e-6), 0, 1)
+        colors = np.array([(127, 172, 255), (246, 247, 245), (255, 173, 76)])
+        palette = np.column_stack([np.interp(depth, [0, 0.5, 1], channel) for channel in colors.T]).astype(int)
+        positions = np.rint(scene.star_peak_xy).astype(int)
+        indices = np.argsort(stars.source_codes != 0, kind="stable")
+        for i in indices:
+            position = tuple(positions[i])
+            color = palette[i].tolist()
+            matched = stars.source_codes[i] != 0
+            cv2.circle(frame, position, 4 if matched else 2, color, 1 if matched else -1, cv2.LINE_AA)
+    return frame
+
+
+def render_camera_route(scene: PreparedVolumeScene, camera: CameraExportConfig, frame: np.ndarray,
+                        pose: CameraPose | None = None) -> np.ndarray:
+    """Draw an oblique projection of the eye positions over the current photographic view."""
+    path, focus = build_camera_path_for_scene(scene, camera)
+    height, width = frame.shape[:2]
+
+    def project(xy):
+        uv = _project_focus_uv(xy, width / height, pose)
+        return tuple(np.rint(np.clip(uv, -10, 10) * (width - 1, height - 1)).astype(int))
+    # Project along a fixed 20-degree incline to make straight Z dollies visible.
+    # The home eye is anchored at the image center, even on a cropped preview.
+    home_z = path.poses[0].eye[2]
+    incline = math.tan(math.radians(20))
+    points = np.array([project((x, y + (home_z - z) * incline))
+                       for x, y, z in (p.eye for p in path.poses)], np.int32)
+    result = frame.copy()
+    cv2.polylines(result, [points], False, (68, 222, 211), 2, cv2.LINE_AA)
+    for i in (len(points) // 4, 3 * len(points) // 4):
+        j = min(i + max(len(points) // 20, 1), len(points) - 1)
+        cv2.arrowedLine(result, points[i], points[j], (255, 215, 133), 2, cv2.LINE_AA, tipLength=0.4)
+    cv2.circle(result, points[0], 4, (95, 248, 157), -1, cv2.LINE_AA)
+    cv2.circle(result, points[-1], 7, (255, 183, 105), 2, cv2.LINE_AA)
+    foci = (focus,)
+    if camera.camera_mode == "multi_focus":
+        foci = resolve_focus_points(camera.focus_points, scene.auto_focus_xy, scene.auto_focus_b_xy, scene.aspect)
+    for index, xy in enumerate(foci, 1):
+        x, y = project(xy)
+        cv2.drawMarker(result, (x, y), (255, 240, 160), cv2.MARKER_CROSS, 15, 2)
+        if len(foci) > 1:
+            cv2.putText(result, str(index), (x + 8, y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                        (255, 240, 160), 1, cv2.LINE_AA)
+    return result
+
+
+def render_auxiliary_view(scene: PreparedVolumeScene, view_kind: str) -> np.ndarray:
+    """Render an image-aligned HD depth or dust diagnostic as uint8 RGB."""
+    cloud = scene.volume
+    if not isinstance(cloud, HdNebulaCloud):
+        raise ValueError("Auxiliary views require an HD cloud scene")
+    if view_kind == "depth":
+        # Keep the same scale while sculpting so colors show absolute depth changes.
+        extent = max(cloud.config.depth_range, 1e-6)
+        bgr = cv2.applyColorMap(_rgb8(0.5 + cloud.depth_map / extent), cv2.COLORMAP_INFERNO)
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    if view_kind == "thickness":
+        scale = max(cloud.config.cloud_thickness, 1e-6)
+        return cv2.cvtColor(_rgb8(cloud.main_thickness / scale), cv2.COLOR_GRAY2RGB)
+    if view_kind == "star_distance":
+        return _star_distance_view(scene)
+    if view_kind == "dust":
+        gray = 0.38 * cv2.cvtColor(cloud.underlay_rgb, cv2.COLOR_RGB2GRAY)[..., None]
+        amber = np.array((1.0, 0.68, 0.32), dtype=np.float32)
+        return _rgb8(gray + cloud.dust_mask[..., None] * (amber - gray))
+    raise ValueError(f"Unknown auxiliary view: {view_kind!r}")
+
+
+def build_camera_path_for_scene(
+    scene: PreparedVolumeScene, cam_cfg: CameraExportConfig,
+) -> tuple[CameraPath, tuple[float, float]]:
+    """Resolve the focus and use the video aspect, including even-pixel rounding."""
+    width, height = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
+    return _build_camera_path(scene, cam_cfg, width / height)
+
+
+def _build_camera_path(
+    scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, aspect: float, *,
+    pullback_scale: float | None = None,
+) -> tuple[CameraPath, tuple[float, float]]:
+    if not math.isfinite(cam_cfg.duration_sec) or cam_cfg.duration_sec <= 0 or cam_cfg.fps < 1:
+        raise ValueError("duration_sec and fps must be positive")
+    count = round(cam_cfg.duration_sec * cam_cfg.fps)
+    focus = scene.auto_focus_xy if cam_cfg.focus_xy is None else cam_cfg.focus_xy
+    volume = scene.volume
+    if len(focus) != 2 or not all(math.isfinite(value) for value in focus):
+        raise ValueError("focus_xy must contain two finite coordinates")
+    if not 0.0 <= cam_cfg.dolly_fraction <= 1.0:
+        raise ValueError("dolly_fraction must be in [0, 1]")
+    points = cam_cfg.focus_points
+    if cam_cfg.camera_mode == "multi_focus":
+        points = resolve_focus_points(points, scene.auto_focus_xy, scene.auto_focus_b_xy, scene.aspect)
+        focus = points[0]
+    common = dict(num_frames=count, fps=cam_cfg.fps, fov_y_deg=volume.fov_y_deg, focus_xy=focus)
+    _, framing_scale = _crop_fractions(scene.aspect, aspect)
+    if cam_cfg.camera_mode == "turntable" and scene.engine == "hd_cloud":
+        h, w = volume.main_depth.shape
+        col = int(np.clip((1 + focus[0] / volume.aspect) * w / 2, 0, w - 1))
+        row = int(np.clip((1 - focus[1]) * h / 2, 0, h - 1))
+        path = build_isolated_orbit_path(
+            focus_z=float(volume.main_depth[row, col]),
+            **common, aspect=aspect, dolly_fraction=cam_cfg.dolly_fraction, orbit_deg=cam_cfg.orbit_deg,
+            bounds_min=volume.bounds_min, bounds_max=volume.bounds_max,
+            photo_aspect=volume.aspect, framing_scale=framing_scale,
+        )
+    elif cam_cfg.camera_mode in (*CAMERA_TEMPLATES, "cinematic"):
+        focus_b = scene.auto_focus_b_xy if cam_cfg.focus_b_xy is None else cam_cfg.focus_b_xy
+        hd = isinstance(volume, HdNebulaCloud)
+        path = build_camera_template(
+            cam_cfg.camera_mode,
+            **common, aspect=aspect, dolly_fraction=cam_cfg.dolly_fraction, orbit_x_deg=cam_cfg.orbit_deg,
+            focus_b_xy=focus_b, focus_points=points, focus_aspect=scene.aspect, focus_arc_bows=cam_cfg.focus_arc_bows,
+            sweep_deg=cam_cfg.orbit_deg, pullback_scale=pullback_scale,
+            bounds_min=volume.bounds_min, bounds_max=volume.bounds_max,
+            ray_aligned_bounds=hd, framing_scale=framing_scale,
+            photo_aspect=volume.aspect if hd and (
+                cam_cfg.aspect_preset != "original" or cam_cfg.camera_mode not in ("cinematic", "elliptical")
+            ) else None,
+        )
+    elif cam_cfg.camera_mode == "interstellar":
+        path = build_interstellar_flythrough_path(
+            **common, penetration_fraction=cam_cfg.dolly_fraction, look_yaw_deg=cam_cfg.orbit_deg,
+        )
+        path = _crop_camera_path(path, framing_scale)
+    else:
+        raise ValueError(f"Unknown camera mode: {cam_cfg.camera_mode!r}")
+    return path, focus
+
+
+def _camera_stars(scene: PreparedVolumeScene, camera_mode: str) -> StarField:
+    if camera_mode == "interstellar" or (camera_mode == "turntable" and scene.engine == "volume_r5"):
+        return augment_surrounding_starfield(
+            scene.stars, aspect=scene.aspect, fov_y_deg=scene.volume.fov_y_deg, seed=scene.stars.seed,
+        )
+    return scene.stars
+
+
+def _render_preview_with_pose(
+    scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, progress_t: float, preview_width: int = 960,
+) -> tuple[np.ndarray, CameraPose]:
+    if not 0.0 <= progress_t <= 1.0 or preview_width < 1:
+        raise ValueError("progress_t must be in [0, 1] and preview_width must be positive")
+    video_w, video_h = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
+    video_aspect = video_w / video_h
+    path, focus = _build_camera_path(scene, cam_cfg, video_aspect)
+    # Round height up so the preview's ray cone stays inside the export cone.
+    height = math.ceil(preview_width / video_aspect)
+    pose = path.poses[round(progress_t * (path.num_frames - 1))]
+    stars = _camera_stars(scene, cam_cfg.camera_mode)
+    with preview_renderer(scene, stars, preview_width, height, lightweight=False,
+                          post_process=cam_cfg.post_process) as (renderer, config):
+        frame = renderer.render_frame(pose, config)
+    return _grade_frame(frame, cam_cfg.post_process, focus, pose, cam_cfg.camera_mode in ("dual_focus", "multi_focus")), pose
+
+
+def _grade_frame(
+    frame: np.ndarray, config: PostProcessConfig, focus: tuple[float, float], pose: CameraPose, dual_focus: bool,
+) -> np.ndarray:
+    if config.dof_strength:
+        focus_uv = _project_focus_uv(pose.target[:2] if dual_focus else focus, frame.shape[1] / frame.shape[0], pose)
+        return apply_post_process(frame, config, focus_uv=focus_uv)
+    return apply_post_process(frame, config)
+
+
+def render_single_preview_frame(
+    scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, progress_t: float, preview_width: int = 960,
+) -> np.ndarray:
+    """Render only the frame at the requested timeline fraction as uint8 RGB."""
+    frame, _ = _render_preview_with_pose(scene, cam_cfg, progress_t, preview_width)
+    return frame
+
+
+def render_preview_sequence(
+    scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, *, preview_width: int = _DEFAULT_PREVIEW_EDGE, max_frames: int = 360,
+    on_progress: Progress | None = None, cancel_event: threading.Event | None = None,
+) -> tuple[list[np.ndarray], float]:
+    """Render RGB8 samples of the export path and return their real-time playback rate.
+
+    A cancelled render returns an empty sequence and zero FPS.
+    """
+    if preview_width < 2 or max_frames < 1:
+        raise ValueError("preview_width must be at least 2 and max_frames must be positive")
+    if cancel_event is not None and cancel_event.is_set():
+        return [], 0
+    path, focus = build_camera_path_for_scene(scene, cam_cfg)
+    video_w, video_h = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
+    aspect = video_w / video_h
+    width = max(1, math.floor(preview_width * min(1.0, aspect)))
+    height = max(1, math.ceil(preview_width * min(1.0, 1 / aspect)))
+    count = min(max_frames, max(24, round(cam_cfg.duration_sec * 15)))
+    indices = np.rint(np.linspace(0, path.num_frames - 1, count)).astype(np.intp)
+    stars = _camera_stars(scene, cam_cfg.camera_mode)
+    if on_progress:
+        on_progress(0, count, "upload")
+    if cancel_event is not None and cancel_event.is_set():
+        return [], 0
+
+    frames = []
+    with preview_renderer(scene, stars, width, height, post_process=cam_cfg.post_process) as (renderer, config):
+        for done, index in enumerate(indices, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                return [], 0
+            pose = path.poses[index]
+            frame = renderer.render_frame(pose, config)
+            frames.append(_grade_frame(frame, cam_cfg.post_process, focus, pose, cam_cfg.camera_mode in ("dual_focus", "multi_focus")))
+            if on_progress:
+                on_progress(done, count, "render")
+    if cancel_event is not None and cancel_event.is_set():
+        return [], 0
+    return frames, count / cam_cfg.duration_sec
+
+
+def _hd_render_config(width: int, height: int, post_process: PostProcessConfig) -> HdCloudRenderConfig:
+    return HdCloudRenderConfig(width, height, calibrate_sprite_flux=True,
+                               closeup_sharpen=post_process.closeup_sharpen, micro_filament=post_process.micro_filament)
+
+
+@contextmanager
+def preview_renderer(scene: PreparedVolumeScene, stars: StarField, width: int, height: int, *, lightweight=True,
+                     native_textures=False, post_process: PostProcessConfig = PostProcessConfig()):
+    """Upload once and hold the scene until the consumer releases its preview session."""
+    volume = scene.volume
+    if isinstance(volume, HdNebulaCloud) and lightweight:
+        # Filter the GPU input planes once. At preview resolution this also
+        # avoids supersampling and resizing every frame for flux calibration.
+        photo_h, photo_w = volume.main_depth.shape
+        scale = min(1.0, max(width / photo_w, height / photo_h))
+        textures = {}
+        if scale < 1.0 and not native_textures:
+            size = (max(1, round(photo_w * scale)), max(1, round(photo_h * scale)))
+            for name in ("underlay_rgb", "foreground_rgb", "foreground_alpha", "dust_transmittance",
+                         "main_depth", "main_thickness", "front_depth", "front_thickness"):
+                textures[name] = cv2.resize(getattr(volume, name), size, interpolation=cv2.INTER_AREA)
+        quality = replace(
+            volume.config, mesh_long_edge=min(volume.config.mesh_long_edge, 112),
+            depth_samples=min(volume.config.depth_samples, 8), foreground_samples=min(volume.config.foreground_samples, 4),
+        )
+        volume = replace(volume, config=quality, **textures)
+    if isinstance(volume, HdNebulaCloud):
+        upload_args = (volume, stars, scene.sprites)
+        renderer_type = WgpuHdCloudRenderer
+        render_config = _hd_render_config(width, height, post_process)
+    else:
+        upload_args = (volume, stars)
+        renderer_type = WgpuVolumeRenderer
+        render_config = VolumeRenderConfig(width, height, step_count=96) if lightweight else VolumeRenderConfig(width, height)
+    with renderer_type() as renderer:
+        renderer.upload_scene(*upload_args)
+        yield renderer, render_config
+
+
+def _crop_reference(
+    reference: np.ndarray, source_aspect: float, size: tuple[int, int],
+) -> np.ndarray:
+    image = Image.fromarray(reference)
+    crop_x, crop_y = _crop_fractions(source_aspect, size[0] / size[1])
+    x = (1.0 - crop_x) * image.width / 2.0
+    y = (1.0 - crop_y) * image.height / 2.0
+    return np.asarray(image.resize(
+        size, Image.Resampling.LANCZOS, box=(x, y, image.width - x, image.height - y),
+    ))
+
+
+def _add_share_video(
+    metrics: dict[str, object], master: Path, size: tuple[int, int], requested: bool,
+) -> None:
+    if requested and max(size) > 1920:
+        share = transcode_share_video(master, master.with_name(f"{master.stem}_share_1080p.mp4"))
+        metrics["share_video_path"] = str(share)
+
+
+def _check_video_output_dir(scene: PreparedVolumeScene, out_dir: Path) -> None:
+    if out_dir.is_relative_to(Path("E:/photo_out/0-深空天体").resolve()):
+        raise ValueError("原始照片目录只读")
+    if (scene._sample_dir and out_dir.is_relative_to(scene._sample_dir)) or out_dir.is_relative_to(
+        (_ROOT / "datasets/samples").resolve()
+    ):
+        raise ValueError("Output directory must be outside the read-only sample directories")
+    for source in scene._input_paths:
+        if source.parent == out_dir and source.name.casefold().startswith(("frame_", "cygnus_wall_crop_")):
+            raise ValueError("Output key frames could overwrite an input image")
+
+
+def export_scene_video(
+    scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, on_progress: Progress | None = None,
+) -> dict[str, object]:
+    """Encode H.264 and save key frames and metrics in the selected directory."""
+    out_dir = Path(cam_cfg.out_dir).expanduser().resolve()
+    _check_video_output_dir(scene, out_dir)
+    size = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
+    path, focus = _build_camera_path(scene, cam_cfg, size[0] / size[1])
+    reference = _crop_reference(scene.reference_preview, scene.aspect, size)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    metrics = _render_volume_video(
+        out_dir, scene.sample_name, reference, scene.volume, _camera_stars(scene, cam_cfg.camera_mode), path,
+        center_peak_crop=cam_cfg.camera_mode != "turntable",
+        native_photometry=scene._native_photometry, sprites=scene.sprites, on_progress=on_progress,
+        post_process=cam_cfg.post_process, focus_xy=focus, dual_focus=cam_cfg.camera_mode in ("dual_focus", "multi_focus"),
+    )
+    master = out_dir / f"{scene.sample_name}_flythrough.mp4"
+    metrics.update(
+        camera_mode=cam_cfg.camera_mode, dolly_fraction=cam_cfg.dolly_fraction, orbit_deg=cam_cfg.orbit_deg,
+        aspect_preset=cam_cfg.aspect_preset,
+        engine=scene.engine, resolved_volume_mode=scene.engine if isinstance(scene.volume, HdNebulaCloud) else scene.volume.mode,
+        focus_xy=focus, wcs_solver=scene.wcs_solver,
+        gaia_matched_stars=scene.gaia_matched_stars, build_volume_sec=scene.build_volume_sec,
+        hipparcos_matched_stars=scene.hipparcos_matched_stars,
+        video_path=str(master),
+    )
+    if cam_cfg.camera_mode == "dual_focus":
+        metrics["focus_b_xy"] = scene.auto_focus_b_xy if cam_cfg.focus_b_xy is None else cam_cfg.focus_b_xy
+    if on_progress and cam_cfg.also_export_1080p and max(size) > 1920:
+        on_progress(path.num_frames, path.num_frames, "transcode")
+    _add_share_video(metrics, master, size, cam_cfg.also_export_1080p)
+    (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    if on_progress:
+        on_progress(path.num_frames, path.num_frames, "done")
+    return metrics
+
+
+def _lift_photo_detail(
+    volume: NebulaVolume, reference: np.ndarray, composite: np.ndarray, starless: np.ndarray,
+) -> NebulaVolume:
+    """Keep native luminance detail on the existing world-projected texture."""
+    width, height = reference.shape[1::-1]
+    size = (width, height)
+    luma = cv2.transform(_srgb_to_linear(composite), _LUMA_BT709)
+    working_luma = cv2.resize(luma, size, interpolation=cv2.INTER_LANCZOS4)
+    native_luma = cv2.transform(_LINEAR_RGB8[reference], _LUMA_BT709)
+    contrast = (native_luma + 0.002) / (np.maximum(working_luma, 0.0) + 0.002)
+    # Suppress this detail around separated stars so they move only in 3D.
+    star_mask = np.max(np.abs(composite - starless), axis=2)
+    star_mask = cv2.resize(star_mask, size, interpolation=cv2.INTER_LINEAR)
+    detail_weight = np.clip(1.0 - star_mask / 0.04, 0.0, 1.0)
+    detail = cv2.resize(volume.photo_detail, size, interpolation=cv2.INTER_LINEAR)
+    detail *= 1.0 + detail_weight * np.clip(contrast - 1.0, -0.5, 1.0)
+    return replace(volume, photo_detail=detail)
+
+
+def _calibrate_native_star_flux(
+    renderer: WgpuVolumeRenderer, volume: NebulaVolume, stars: StarField,
+    home: CameraPose, config: VolumeRenderConfig, reference: np.ndarray,
+) -> StarField:
+    """Fit stellar emission to native aperture samples through the home-view dust."""
+    x, y, z = stars.positions.T
+    camera_z = home.eye[2]
+    visible = np.flatnonzero(z < camera_z - home.near)
+    pixels_per_unit = (0.5 * config.height * default_camera_z(home.fov_y_deg)) / (camera_z - z[visible])
+    px = np.rint((config.width - 1) / 2 + x[visible] * pixels_per_unit).astype(np.intp)
+    py = np.rint((config.height - 1) / 2 - y[visible] * pixels_per_unit).astype(np.intp)
+    on_image = (0 <= px) & (px < config.width) & (0 <= py) & (py < config.height)
+    indices = visible[on_image]
+    if not indices.size:
+        return stars
+
+    # Sample a small aperture around each working-resolution detection.
+    offsets = np.arange(-3, 4)
+    cols = np.clip(px[on_image, None, None] + offsets[None, None, :], 0, config.width - 1)
+    rows = np.clip(py[on_image, None, None] + offsets[None, :, None], 0, config.height - 1)
+    renderer.upload_scene(volume)
+    nebula = _LINEAR_RGB8[renderer.render_frame(home, config)[rows, cols]]
+    renderer.upload_scene(volume, stars)
+    prediction = np.maximum(_LINEAR_RGB8[renderer.render_frame(home, config)[rows, cols]] - nebula, 0.0)
+    observed = np.maximum(_LINEAR_RGB8[reference[rows, cols]] - nebula, 0.0)
+    power = np.sum(prediction**2, axis=(1, 2, 3))
+    gain = np.divide(
+        np.sum(prediction * observed, axis=(1, 2, 3)), power,
+        out=np.ones_like(power), where=power > 1e-8,
+    )
+    # The shader linearizes the fitted sRGB peaks before adding emission.
+    peak = stars.colors[indices] * stars.intensities[indices, None]
+    linear_peak = _srgb_to_linear(peak) * np.clip(gain[:, None], 0.4, 8.0)
+    peak = np.where(linear_peak <= 0.0031308, 12.92 * linear_peak,
+                    1.055 * linear_peak**(1 / 2.4) - 0.055)
+    intensities, colors = stars.intensities.copy(), stars.colors.copy()
+    intensities[indices] = peak.max(axis=1)
+    colors[indices] = peak / intensities[indices, None]
+    return replace(stars, intensities=intensities, colors=colors)
+
+
+def _render_volume_video(
+    out_dir: Path,
+    sample_name: str,
+    reference: np.ndarray,
+    volume: NebulaVolume | HdNebulaCloud,
+    stars: StarField,
+    path: CameraPath,
+    *,
+    center_peak_crop: bool = False,
+    native_photometry: bool = False,
+    sprites: StarSpriteAtlas | None = None,
+    on_progress: Progress | None = None,
+    post_process: PostProcessConfig = PostProcessConfig(),
+    focus_xy: tuple[float, float] = (0.0, 0.0),
+    dual_focus: bool = False,
+) -> dict[str, object]:
+    height, width = reference.shape[:2]
+    hd = isinstance(volume, HdNebulaCloud)
+    if hd:
+        config = _hd_render_config(width, height, post_process)
+        renderer_type = WgpuHdCloudRenderer
+    else:
+        config = VolumeRenderConfig(width, height)
+        renderer_type = WgpuVolumeRenderer
+    peak = path.num_frames // 2
+    key_indices = {0, path.num_frames // 4, peak, 3 * path.num_frames // 4}
+    key_frames: dict[str, np.ndarray] = {}
+    video_path = out_dir / f"{sample_name}_flythrough.mp4"
+    last_luma: np.ndarray | None = None
+    max_jump = 0.0
+    max_black_pixels = 0
+    frame_times: list[float] = []
+
+    if on_progress:
+        on_progress(0, path.num_frames, "upload")
+    with renderer_type() as renderer:
+        if hd:
+            upload_ms = renderer.upload_scene(volume, stars, sprites)
+        else:
+            if native_photometry:
+                stars = _calibrate_native_star_flux(renderer, volume, stars, path.poses[0], config, reference)
+            upload_ms = renderer.upload_scene(volume, stars)
+        adapter = renderer.adapter_info if hd else None
+        start = time.perf_counter()
+        with VideoWriter(video_path, width, height, path.fps) as video:
+            for index, pose in enumerate(path.poses):
+                frame_start = time.perf_counter()
+                frame = renderer.render_frame(pose, config)
+                frame_times.append(time.perf_counter() - frame_start)
+                frame = _grade_frame(frame, post_process, focus_xy, pose, dual_focus)
+                video.write_frame(frame)
+                if index == 0:
+                    first_frame = frame
+                if index in key_indices:
+                    key_frames[f"frame_{index:03d}.png"] = frame
+                if index == peak and sample_name.casefold() == "ngc7000":
+                    if center_peak_crop:
+                        crop = frame[round(0.265 * height):round(0.735 * height),
+                                     round(0.285 * width):round(0.715 * width)]
+                    else:
+                        crop = frame[round(0.53 * height):, round(0.57 * width):]
+                    key_frames[f"cygnus_wall_crop_f{index:03d}.png"] = crop
+                luma = cv2.transform(frame.astype(np.float32), _LUMA_BT709)
+                max_black_pixels = max(max_black_pixels, luma.size - cv2.countNonZero(luma))
+                if last_luma is not None:
+                    max_jump = max(max_jump, cv2.mean(cv2.absdiff(luma, last_luma))[0])
+                last_luma = luma
+                if on_progress:
+                    on_progress(index + 1, path.num_frames, "render")
+            if on_progress:
+                on_progress(path.num_frames, path.num_frames, "encode")
+        total_render_sec = time.perf_counter() - start
+    key_frames["frame_last.png"] = frame
+    for filename, key_frame in key_frames.items():
+        Image.fromarray(key_frame).save(out_dir / filename)
+
+    first = first_frame.astype(np.float32)
+    ref_error = first - reference
+    ref_mse = float(np.mean(ref_error**2))
+    metrics = {
+        "first_frame_mae": float(np.abs(ref_error).mean()),
+        "first_frame_psnr_db": 10 * math.log10(255**2 / ref_mse) if ref_mse else None,
+        "loop_mae": float(np.abs(first - frame).mean()),
+        "max_luma_jump": max_jump,
+        "max_black_pixels_per_frame": max_black_pixels,
+        "total_render_sec": total_render_sec,
+        "resolution": f"{width}x{height}",
+        "frames": path.num_frames,
+        "fps": path.fps,
+        "stars": stars.count,
+        "upload_ms": upload_ms,
+        "avg_frame_ms": 1000.0 * float(np.mean(frame_times)),
+        "max_lateral_eye_x": max(abs(pose.eye[0]) for pose in path.poses),
+        "lateral_eye_x_span": max(pose.eye[0] for pose in path.poses) - min(pose.eye[0] for pose in path.poses),
+    }
+    if hd:
+        metrics.update(
+            backend=WgpuHdCloudRenderer.backend_name, adapter=adapter, gpu_render_readback_sec=sum(frame_times),
+            sprite_count=0 if sprites is None else len(sprites.star_indices),
+        )
+    return metrics

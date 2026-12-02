@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>深空摄影 · 3D 漫游</title>
+  <style>
+    * { box-sizing: border-box }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden }
+    body { background: #090c10 url(underlay.webp) center/cover no-repeat; color: #f3f5f5;
+      font: 14px/1.5 system-ui, sans-serif }
+    canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab }
+    canvas:active { cursor: grabbing }
+    [hidden] { display: none !important }
+    #hud { position: absolute; inset: auto 0 0; padding: 48px max(20px, env(safe-area-inset-right))
+      max(16px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+      background: linear-gradient(transparent, #090e16e6); pointer-events: none }
+    h1 { margin: 0 0 10px; font: 500 clamp(19px,3vw,30px)/1.2 Georgia, serif; letter-spacing: .04em }
+    nav { display: flex; align-items: center; flex-wrap: wrap; gap: 6px }
+    button, label { font: inherit; color: inherit; background: #141b24db; border: 1px solid #70828885;
+      border-radius: 6px; padding: 6px 10px; cursor: pointer; pointer-events: auto }
+    button[aria-pressed="true"] { background: #d1e8ea; border-color: #d1e8ea; color: #102027 }
+    button:disabled { opacity: .5; cursor: default }
+    input { accent-color: #b8e3e3; vertical-align: middle }
+    p { margin: 8px 0 0; color: #d7dedf; font-size: 12px }
+    #toggle { position: absolute; top: max(12px, env(safe-area-inset-top)); right: max(12px, env(safe-area-inset-right)) }
+    #notice { position: absolute; top: 12px; left: 12px; max-width: 70%; padding: 8px 12px; background: #111c }
+    @media (max-height: 360px) { #hud { padding-top: 12px } h1 { font-size: 16px } }
+  </style>
+  <script defer src="viewer.js"></script>
+</head>
+<body>
+  <canvas id="sky" tabindex="0" aria-label="深空三维场景"></canvas>
+  <div id="notice" role="status">正在载入星云…</div>
+  <section id="hud">
+    <h1 id="name"></h1>
+    <nav aria-label="漫游控制">
+      <button id="tour" aria-pressed="false">自动巡航</button>
+      <button id="free" aria-pressed="false">自由探索</button>
+      <button id="reset">重置视角 (R)</button>
+      <label><input type="checkbox" id="safe" checked> 安全边界</label>
+    </nav>
+    <p>WASD 移动 · Q/E 升降 · 拖拽转视角 · 滚轮推进 · Shift 加速 · 手机单指转向/双指推进</p>
+  </section>
+  <button id="toggle" aria-controls="hud" aria-expanded="true">隐藏控制</button>
+</body>
+</html>
