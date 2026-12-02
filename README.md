@@ -1,6 +1,6 @@
 # DeepSpace3D · 深空摄影三维工作台
 
-把一张深空照片做成可循环的星际穿越视频，或让访客在个人摄影主页上自行探索星云。工作台在 Windows 本地运行，输出视频、工程和网页包时都可以另选目录。
+把一张深空照片做成可循环的星际穿越视频，或导出可交互探索的纯静态 WebGL2 网页 3D 互动包。工作台在 Windows 本地运行，输出视频、工程和网页包时都可以另选目录。
 
 ## 快速上手 · Quick start
 
@@ -8,7 +8,7 @@
 2. 点 **选择单张深空照片**，导入 JPG、PNG 或 TIFF。在 **3D 体积重建** 中保留 **自动识别** 和 **高清云层**，点 **构建 3D 场景**。
 3. 点 **动态预览** 看完一次运镜。在 **工程与视频** 中选择输出目录，点 **导出 MP4** 或 **导出网页 3D 互动包**。
 
-**English quick start.** On Windows, open `启动工作台.cmd` (Launch Workbench), select a finished photo, then choose **构建 3D 场景** (Build 3D Scene). Use **动态预览** (Motion Preview) to review the shot. Choose **导出 MP4** for video or **导出网页 3D 互动包** for a self-contained WebGL2 viewer. Host the entire generated `*_web/` folder and embed its `index.html` using the example below.
+**English quick start.** On Windows, open `启动工作台.cmd` (Launch Workbench), select a finished photo, then choose **构建 3D 场景** (Build 3D Scene). Use **动态预览** (Motion Preview) to review the shot. Choose **导出 MP4** for video or **导出网页 3D 互动包** for a self-contained WebGL2 viewer.
 
 **Inputs and controls.** Import a single photo, a composite with registered starless and star layers, or monochrome LRGB / SHO channels. The workbench recognizes five target types and uses ASTAP, Gaia DR3 and Hipparcos to place matched stars at catalog-based depths. Choose among seven camera paths, drag focus points and curve handles, or use WASD to explore. The default 720px preview follows the shot's actual duration. For sharing, export a 4K master and transcode a 1080p copy in the same job.
 
@@ -57,24 +57,6 @@ $env:PYTHONPATH = (Resolve-Path .\src).Path
 ```
 
 M8 门禁读取 `E:\photo_out\0-深空天体` 中约定的 `M45.jpg`、`dd.jpg`、`m33.jpg`，将关键帧和指标写入 `outputs/v1_m8_verify/`。复现门禁需要这三张对应的照片。
-
-## 个人摄影主页 · Embed on your site
-
-After running `export-web`, use the command below and open `http://127.0.0.1:8000/ngc7000_web/index.html`. To publish, copy the whole `ngc7000_web` folder under your site's `gallery` directory and paste the iframe into the gallery page.
-
-本地查看刚导出的网页包，在项目根目录运行以下命令并访问 `http://127.0.0.1:8000/ngc7000_web/index.html`。按 `Ctrl+C` 停止服务。若使用现有演示包，把 `outputs/my_web` 换成 `outputs/v1_m13_web_demo`。
-
-```powershell
-.\.venv\Scripts\python.exe -m http.server 8000 --bind 127.0.0.1 --directory outputs/my_web
-```
-
-将整个 `ngc7000_web/` 放入作品页旁的 `gallery/` 目录，再把下面的 HTML 放进作品页。读者可以直接在画面里切换巡航与探索。
-
-```html
-<iframe title="NGC 7000 北美星云互动探索"
-        src="./gallery/ngc7000_web/index.html" loading="lazy"
-        style="display:block;width:100%;aspect-ratio:16/9;border:0"></iframe>
-```
 
 ## 手册与开源合规 · Documentation & credits
 
