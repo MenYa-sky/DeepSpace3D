@@ -99,7 +99,9 @@ def main(argv: list[str] | None = None) -> int:
     stereo.add_argument("--wiggle-fps", type=int, default=StereoExportConfig().wiggle_fps)
     batch = sub.add_parser("batch", help="Render saved .ds3d.json projects in order")
     batch.add_argument("projects", nargs="+", type=Path)
-    sub.add_parser("ui", help="Open the PySide6 workbench")
+    ui = sub.add_parser("ui", help="Open the PySide6 workbench")
+    ui.add_argument("--sample", type=Path, help="Open this photo or sample directory")
+    ui.add_argument("--out-dir", type=Path, help="Default directory for workbench exports")
     argv = list(sys.argv[1:] if argv is None else argv)
     for i in range(len(argv) - 2, -1, -1):
         if argv[i] in ("--focus", "--focus-b") and argv[i + 1].startswith("-") and "," in argv[i + 1]:
@@ -108,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "ui":
         from .ui.workbench import launch_workbench
 
-        return launch_workbench()
+        return launch_workbench(sample=args.sample, out_dir=args.out_dir)
     if args.command == "batch":
         return _run_batch(args.projects)
 

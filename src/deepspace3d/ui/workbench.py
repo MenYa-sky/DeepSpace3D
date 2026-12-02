@@ -3128,9 +3128,13 @@ class DeepSpaceWorkbench(QMainWindow):
         super().closeEvent(event)
 
 
-def launch_workbench() -> int:
+def launch_workbench(sample: Path | None = None, out_dir: Path | None = None) -> int:
     app = QApplication([])
     app.setStyle("Fusion")
     window = DeepSpaceWorkbench()
+    if out_dir is not None:
+        window._set_output_dir(Path(out_dir).resolve())
+    if sample is not None:
+        window._load_source(Path(sample).resolve())
     window.show()
     return app.exec()
