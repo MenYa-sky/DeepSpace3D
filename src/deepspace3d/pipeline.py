@@ -30,22 +30,26 @@ from .camera_paths import (
     build_camera_template,
     build_interstellar_flythrough_path,
     build_isolated_orbit_path,
+    build_nebula_canyon_path,
     build_starship_voyage_path,
     estimate_luminous_focus,
     estimate_salient_focus,
     estimate_secondary_focus,
+    _poses_within_frustum,
     resolve_focus_points,
     validate_focus_bows,
 )
-from .contracts import CameraPath, CameraPose, SceneImageSet, StarField, default_camera_z
+from .contracts import CameraPath, CameraPose, SceneImageSet, StarField, default_camera_z, look_at, perspective
 from .hd_cloud import HdCloudConfig, HdNebulaCloud, build_hd_nebula_cloud
 from .hardware import gpu_vram_gb
 from .io_loader import _find_layer, load_image_rgb_float32
+from .multiplane_nebula import MultiplaneNebulaCloud, build_multiplane_nebula, is_widefield_nebula
 from .nebula_depth import LocalEdit, NebulaDepthConfig
 from .presets import TARGET_PROFILES, TARGET_TYPES, PostProcessConfig, _project_focus_uv, apply_post_process, detect_target_type
 from .gaussian_cloud import GaussianNebulaCloud
 from .renderers.wgpu_gaussian_renderer import GaussianRenderConfig, WgpuGaussianRenderer
 from .renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
+from .renderers.wgpu_multiplane_renderer import MultiplaneRenderConfig, WgpuMultiplaneRenderer
 from .renderers.wgpu_volume_renderer import VolumeRenderConfig, WgpuVolumeRenderer
 from .star_separation import (
     SeparatedScene, StarSeparationConfig, StarSpriteAtlas, augment_starship_corridor_starfield,
@@ -140,7 +144,7 @@ class CameraExportConfig:
 class PreparedVolumeScene:
     sample_name: str
     reference_preview: np.ndarray
-    volume: NebulaVolume | HdNebulaCloud | GaussianNebulaCloud
+    volume: NebulaVolume | HdNebulaCloud | GaussianNebulaCloud | MultiplaneNebulaCloud
     stars: StarField
     auto_focus_xy: tuple[float, float]
     wcs_solver: str | None
@@ -182,6 +186,12 @@ class PreparedVolumeScene:
             return self.auto_focus_xy
         return estimate_luminous_focus(self.starless_working)
 
+    @cached_property
+    def _widefield_starship(self) -> bool:
+        return isinstance(self.volume, MultiplaneNebulaCloud) or (
+            self.starless_working is not None and is_widefield_nebula(self.starless_working, self.resolved_target_type)
+        )
+
     def default_camera_focus(self, camera_mode: str) -> tuple[float, float]:
         return self._starship_focus if camera_mode == "starship_voyage" else self.auto_focus_xy
 
@@ -201,29 +211,33 @@ class PreparedVolumeScene:
         depth = self.depth_config or NebulaDepthConfig(preset=TARGET_PROFILES[target].depth_preset)
         hd = self.hd_config or HdCloudConfig(fov_y_deg=fov, seed=self.stars.seed)
         galaxy = target == "galaxy"
-        depth_range = max(depth.depth_range, hd.depth_range, 1.05 if galaxy else 1.18)
-        depth = replace(depth, depth_range=depth_range, cavity_mode=depth.cavity_mode or target == "emission",
-                        floating_sky_cut=True)
-        hd = replace(hd, depth_range=depth_range, cloud_thickness=max(hd.cloud_thickness, 0.30 if galaxy else 0.36),
-                     floating_sky_cut=True, veil_strength=0.0 if galaxy else 0.62)
         rgb, star_xy = self.starless_working, self.star_peak_xy
-        depth_input, thickness_input = self.depth_input, self.thickness_input
-        if working_edge is not None:
-            h, w = rgb.shape[:2]
-            scale = working_edge / max(h, w)
-            size = max(1, round(w * scale)), max(1, round(h * scale))
-            rgb = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
-            if star_xy is not None:
-                star_xy = (star_xy + 0.5) * np.float32((size[0] / w, size[1] / h)) - 0.5
-            if depth_input is not None:
-                depth_input = cv2.resize(depth_input, size, interpolation=cv2.INTER_AREA)
-            if thickness_input is not None:
-                thickness_input = cv2.resize(thickness_input, size, interpolation=cv2.INTER_AREA)
-        check_cancelled(cancel_event)
-        volume = build_hd_nebula_cloud(
-            rgb, star_xy=star_xy, depth_config=depth, config=hd,
-            depth_input=depth_input, thickness_input=thickness_input, local_edits=self.local_edits,
-        )
+        if self._widefield_starship:
+            volume = build_multiplane_nebula(rgb, star_xy=star_xy, fov_y_deg=fov, max_edge=working_edge or 2400,
+                                             seed=self.stars.seed)
+        else:
+            depth_range = max(depth.depth_range, hd.depth_range, 1.05 if galaxy else 1.18)
+            depth = replace(depth, depth_range=depth_range, cavity_mode=depth.cavity_mode or target == "emission",
+                            floating_sky_cut=True)
+            hd = replace(hd, depth_range=depth_range, cloud_thickness=max(hd.cloud_thickness, 0.30 if galaxy else 0.36),
+                         floating_sky_cut=True, veil_strength=0.0 if galaxy else 0.62)
+            depth_input, thickness_input = self.depth_input, self.thickness_input
+            if working_edge is not None:
+                h, w = rgb.shape[:2]
+                scale = working_edge / max(h, w)
+                size = max(1, round(w * scale)), max(1, round(h * scale))
+                rgb = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
+                if star_xy is not None:
+                    star_xy = (star_xy + 0.5) * np.float32((size[0] / w, size[1] / h)) - 0.5
+                if depth_input is not None:
+                    depth_input = cv2.resize(depth_input, size, interpolation=cv2.INTER_AREA)
+                if thickness_input is not None:
+                    thickness_input = cv2.resize(thickness_input, size, interpolation=cv2.INTER_AREA)
+            check_cancelled(cancel_event)
+            volume = build_hd_nebula_cloud(
+                rgb, star_xy=star_xy, depth_config=depth, config=hd,
+                depth_input=depth_input, thickness_input=thickness_input, local_edits=self.local_edits,
+            )
         check_cancelled(cancel_event)
         sources = ()
         if self.gaia_requested and self.wcs_center_radec and self.wcs_fov_deg:
@@ -233,9 +247,12 @@ class PreparedVolumeScene:
         stars = augment_starship_corridor_starfield(
             self.stars, aspect=self.aspect, fov_y_deg=fov, seed=self.stars.seed, widefield_sources=sources,
             field_center_radec=self.wcs_center_radec, field_fov_deg=self.wcs_fov_deg, sky_to_image=self.sky_to_image,
-            optical=True,
+            optical=True, **(dict(corridor_z_max=3.2, corridor_count=510, ambient_count=0)
+                             if self._widefield_starship else {}),
         )
         check_cancelled(cancel_event)
+        if isinstance(volume, MultiplaneNebulaCloud):
+            stars = _interleave_canyon_stars(stars, self.stars.count, volume)
         catalog_count = int(np.count_nonzero(stars.source_codes[self.stars.count:]))
         sprites = self.sprites
         if sprites is not None:
@@ -252,6 +269,8 @@ class PreparedVolumeScene:
     def engine(self) -> str:
         if isinstance(self.volume, GaussianNebulaCloud):
             return "gaussian_cloud"
+        if isinstance(self.volume, MultiplaneNebulaCloud):
+            return "multiplane_nebula"
         return "hd_cloud" if isinstance(self.volume, HdNebulaCloud) else "volume_r5"
 
     @property
@@ -261,6 +280,23 @@ class PreparedVolumeScene:
 
 def _rgb8(rgb: np.ndarray) -> np.ndarray:
     return np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
+def _interleave_canyon_stars(field: StarField, photo_count: int, cloud: MultiplaneNebulaCloud) -> StarField:
+    """Place part of the synthetic corridor population behind and between the sheets."""
+    rng = np.random.default_rng(field.seed)
+    edges = (-1.9, *(layer.depth_z for layer in cloud.layers))
+    count = 24
+    indices = slice(photo_count, photo_count + count * (len(edges) - 1))
+    depth = rng.uniform(np.repeat(edges[:-1], count) + 0.12, np.repeat(edges[1:], count) - 0.12)
+    home_z = default_camera_z(cloud.fov_y_deg)
+    scale = 1.0 - depth / home_z
+    xy = rng.uniform(-1.0, 1.0, (len(depth), 2)) * (cloud.aspect, 1.0)
+    positions = field.positions.copy()
+    positions[indices] = np.column_stack((xy * scale[:, None], depth))
+    radii = field.radii.copy()
+    radii[indices] = rng.uniform(0.005, 0.012, len(depth)) * scale
+    return replace(field, positions=positions, radii=radii)
 
 
 def _srgb_to_linear(rgb: np.ndarray) -> np.ndarray:
@@ -768,7 +804,10 @@ def _build_camera_path(
         focus = points[0]
     common = dict(num_frames=count, fps=cam_cfg.fps, fov_y_deg=volume.fov_y_deg, focus_xy=focus)
     _, framing_scale = _crop_fractions(scene.aspect, aspect)
-    if cam_cfg.camera_mode == "starship_voyage":
+    if cam_cfg.camera_mode == "starship_voyage" and scene._widefield_starship:
+        path = build_nebula_canyon_path(**common, sweep_deg=_camera_orbit_deg(scene, cam_cfg), aspect=scene.aspect)
+        path = _crop_camera_path(path, framing_scale)
+    elif cam_cfg.camera_mode == "starship_voyage":
         galaxy = scene.resolved_target_type == "galaxy"
         path = build_starship_voyage_path(
             **common, sweep_deg=_camera_orbit_deg(scene, cam_cfg),
@@ -814,14 +853,17 @@ def _get_starship_scene(
     scene: PreparedVolumeScene, cancel_event: threading.Event | None = None, *, preview_edge: int | None = None,
 ) -> PreparedVolumeScene:
     check_cancelled(cancel_event)
+    if isinstance(scene.volume, MultiplaneNebulaCloud):
+        return scene
     if scene._starship_cached is not None:
         return scene._starship_cached
     # Give preview reconstruction headroom for the feather and geometry filters.
     # Cache it separately so a subsequent still or video can use native detail.
     working_edge = None
     if preview_edge is not None and scene.starless_working is not None:
-        candidate = max(256, 2 * preview_edge)
-        if candidate < max(scene.starless_working.shape[:2]):
+        candidate = max(256, preview_edge if scene._widefield_starship else 2 * preview_edge)
+        source_edge = max(scene.starless_working.shape[:2])
+        if candidate < (min(2400, source_edge) if scene._widefield_starship else source_edge):
             working_edge = candidate
     while not scene._starship_lock.acquire(timeout=0.02):
         check_cancelled(cancel_event)
@@ -850,7 +892,8 @@ def _scene_for_camera(
 ) -> PreparedVolumeScene:
     check_cancelled(cancel_event)
     if camera_mode == "starship_voyage" and not (
-        isinstance(scene.volume, HdNebulaCloud) and scene.volume.config.floating_sky_cut
+        isinstance(scene.volume, MultiplaneNebulaCloud)
+        or (isinstance(scene.volume, HdNebulaCloud) and scene.volume.config.floating_sky_cut)
     ):
         return _get_starship_scene(scene, cancel_event, preview_edge=preview_edge)
     return scene
@@ -1002,6 +1045,7 @@ def preview_renderer(scene: PreparedVolumeScene, stars: StarField, width: int, h
     """Upload once and hold the scene until the consumer releases its preview session."""
     check_cancelled(cancel_event)
     volume = scene.volume
+    upload_options = {}
     if isinstance(volume, HdNebulaCloud) and lightweight:
         # Filter the GPU input planes once. At preview resolution this also
         # avoids supersampling and resizing every frame for flux calibration.
@@ -1038,6 +1082,12 @@ def preview_renderer(scene: PreparedVolumeScene, stars: StarField, width: int, h
         render_config = _hd_render_config(width, height, post_process,
                                           floating_mode=volume.config.floating_sky_cut,
                                           photo_star_count=scene.photo_star_count)
+    elif isinstance(volume, MultiplaneNebulaCloud):
+        upload_args = (volume, stars, scene.sprites)
+        renderer_type = WgpuMultiplaneRenderer
+        render_config = MultiplaneRenderConfig(width, height)
+        if lightweight and not native_textures:
+            upload_options["texture_edge"] = max(width, height)
     elif isinstance(volume, GaussianNebulaCloud):
         upload_args = (volume, stars)
         renderer_type = WgpuGaussianRenderer
@@ -1049,7 +1099,7 @@ def preview_renderer(scene: PreparedVolumeScene, stars: StarField, width: int, h
     check_cancelled(cancel_event)
     with renderer_type() as renderer:
         check_cancelled(cancel_event)
-        renderer.upload_scene(*upload_args)
+        renderer.upload_scene(*upload_args, **upload_options)
         check_cancelled(cancel_event)
         yield renderer, render_config
 
@@ -1111,7 +1161,8 @@ def export_scene_video(
     metrics.update(
         camera_mode=cam_cfg.camera_mode, dolly_fraction=cam_cfg.dolly_fraction, orbit_deg=_camera_orbit_deg(scene, cam_cfg),
         aspect_preset=cam_cfg.aspect_preset,
-        engine=scene.engine, resolved_volume_mode=scene.engine if isinstance(scene.volume, HdNebulaCloud) else scene.volume.mode,
+        engine=scene.engine, resolved_volume_mode=(scene.engine if isinstance(scene.volume, (HdNebulaCloud, MultiplaneNebulaCloud))
+                                                  else scene.volume.mode),
         focus_xy=focus, wcs_solver=scene.wcs_solver,
         gaia_matched_stars=scene.gaia_matched_stars, build_volume_sec=scene.build_volume_sec,
         hipparcos_matched_stars=scene.hipparcos_matched_stars,
@@ -1126,9 +1177,91 @@ def export_scene_video(
     check_cancelled(cancel_event)
     _add_share_video(metrics, master, size, cam_cfg.also_export_1080p)
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    if isinstance(scene.volume, MultiplaneNebulaCloud):
+        _save_canyon_summary(out_dir, scene, path, reference, metrics, cancel_event)
     if on_progress:
         on_progress(path.num_frames, path.num_frames, "done")
     return metrics
+
+
+def _save_canyon_summary(
+    out_dir: Path, scene: PreparedVolumeScene, path: CameraPath, reference: np.ndarray, metrics: dict,
+    cancel_event: threading.Event | None,
+) -> None:
+    cloud = scene.volume
+    height, width = reference.shape[:2]
+    source_luma = cv2.cvtColor(reference, cv2.COLOR_RGB2GRAY)
+    source_sky = source_luma <= np.percentile(source_luma, 10)
+    frames = [round(index / 359 * (path.num_frames - 1)) for index in (0, 140, 240, 359)]
+    keyframes = {}
+    for index in dict.fromkeys(frames):
+        check_cancelled(cancel_event)
+        name = f"frame_{index:03d}.png"
+        with Image.open(out_dir / name) as image:
+            rgb = np.asarray(image)
+        black = np.all(rgb == 0, axis=2)
+        rim = np.concatenate((black[0], black[-1], black[1:-1, 0], black[1:-1, -1]))
+        luma_dn = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        luma = luma_dn.astype(np.float32) / 255.0
+        dx = cv2.Sobel(luma, cv2.CV_32F, 1, 0, scale=0.125)
+        dy = cv2.Sobel(luma, cv2.CV_32F, 0, 1, scale=0.125)
+        keyframes[name] = {"black_border_pixels": int(rim.sum()), "sobel_mean": float(cv2.magnitude(dx, dy).mean()),
+                           "faintest_decile_median_dn": float(np.percentile(luma_dn, 5))}
+        if index == 0:
+            launch_sky = float(np.median(luma_dn[source_sky]))
+
+    # Compare projections of the same home-ray probes on all four sheets.
+    # Their relative displacement removes the shared camera translation.
+    start, end = frames[1:3]
+    samples = np.linspace(0.04, 0.96, 33)
+    uv = np.stack(np.meshgrid(samples, samples), axis=-1).reshape(-1, 2)
+    transforms = []
+    for index in (start, end):
+        pose = path.poses[index]
+        transforms.append(perspective(pose.fov_y_deg, width / height, pose.near, pose.far, z_zero_to_one=True)
+                          @ look_at(pose.eye, pose.target, pose.up))
+    shifts, visible = {}, {}
+    home_z = default_camera_z(cloud.fov_y_deg)
+    for index, (layer, short_name) in enumerate(zip(cloud.layers, ("deep", "cool", "warm", "dust"))):
+        check_cancelled(cancel_event)
+        thumb = Image.fromarray(_rgb8(np.dstack((layer.rgb, layer.alpha))))
+        thumb.thumbnail((480, 480), Image.Resampling.LANCZOS)
+        thumb.save(out_dir / f"layer_{index}_{short_name}.png")
+        h, w = layer.relief.shape
+        relief = layer.relief[np.rint(uv[:, 1] * (h - 1)).astype(int), np.rint(uv[:, 0] * (w - 1)).astype(int)]
+        z = layer.depth_z + relief
+        world = np.column_stack(((2.0 * uv[:, 0] - 1.0) * cloud.aspect * (1.0 - z / home_z),
+                                 (1.0 - 2.0 * uv[:, 1]) * (1.0 - z / home_z), z, np.ones_like(z)))
+        clips = [world @ transform.T for transform in transforms]
+        ndc = [clip[:, :2] / np.maximum(clip[:, 3:], path.poses[i].near) for i, clip in zip((start, end), clips)]
+        shifts[layer.name] = (ndc[1] - ndc[0]) * (width / 2, -height / 2)
+        visible[layer.name] = np.logical_and.reduce([
+            (clip[:, 3] > path.poses[i].near) & (np.abs(points).max(axis=1) <= 1.0)
+            for i, clip, points in zip((start, end), clips, ndc)
+        ])
+    pairs = {}
+    for front, back in (("front_dust", "warm_ridge"), ("front_dust", "cool_cavity"), ("warm_ridge", "cool_cavity")):
+        shared = visible[front] & visible[back]
+        delta = (shifts[front] - shifts[back])[shared]
+        pairs[f"{front}_vs_{back}"] = {"shared_visible_probes": int(shared.sum()),
+                                      "median_relative_shift_px": float(np.median(np.linalg.norm(delta, axis=1))) if len(delta) else None}
+    deep = cloud.layers[0]
+    z_min, z_max = deep.depth_z + float(deep.relief.min()), deep.depth_z + float(deep.relief.max())
+    half_height = 1.0 - z_min / home_z
+    low, high = (-cloud.aspect * half_height, -half_height, z_min), (cloud.aspect * half_height, half_height, z_max)
+    launch, arrival = path.poses[0], path.poses[-1]
+    yaw = [math.degrees(math.atan2(p.target[0] - p.eye[0], p.eye[2] - p.target[2])) for p in path.poses]
+    summary = {
+        **metrics, "is_widefield_nebula": True, "use_gaia": scene.gaia_requested, "keyframes": keyframes,
+        "layer_depths_z": {layer.name: layer.depth_z for layer in cloud.layers},
+        "camera": {"launch_z_over_home_z": launch.eye[2] / home_z, "end_z_over_home_z": arrival.eye[2] / home_z,
+                   "effective_yaw_span_deg": max(yaw) - min(yaw),
+                   "base_inside_original_photo_all_frames": _poses_within_frustum(path.poses, width / height, low, high, -1e-6, home_z)},
+        "launch_dark_sky": {"mask": "faintest luminance decile of the source at matching photo coordinates",
+                            "source_median_dn": float(np.median(source_luma[source_sky])), "launch_median_dn": launch_sky},
+        "parallax": {"frames": [start, end], "method": "projected shared home-ray probes on the displaced layers", "pairs": pairs},
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 def _lift_photo_detail(
@@ -1195,7 +1328,7 @@ def _render_volume_video(
     out_dir: Path,
     sample_name: str,
     reference: np.ndarray,
-    volume: NebulaVolume | HdNebulaCloud | GaussianNebulaCloud,
+    volume: NebulaVolume | HdNebulaCloud | GaussianNebulaCloud | MultiplaneNebulaCloud,
     stars: StarField,
     path: CameraPath,
     *,
@@ -1213,9 +1346,13 @@ def _render_volume_video(
     check_cancelled(cancel_event)
     height, width = reference.shape[:2]
     hd = isinstance(volume, HdNebulaCloud)
+    multiplane = isinstance(volume, MultiplaneNebulaCloud)
     if hd:
         config = _hd_render_config(width, height, post_process, floating_mode=starship, photo_star_count=photo_star_count)
         renderer_type = WgpuHdCloudRenderer
+    elif multiplane:
+        config = MultiplaneRenderConfig(width, height)
+        renderer_type = WgpuMultiplaneRenderer
     elif isinstance(volume, GaussianNebulaCloud):
         config = GaussianRenderConfig(width, height)
         renderer_type = WgpuGaussianRenderer
@@ -1236,7 +1373,7 @@ def _render_volume_video(
     if on_progress:
         on_progress(0, path.num_frames, "upload")
     with renderer_type() as renderer:
-        if hd:
+        if hd or multiplane:
             upload_ms = renderer.upload_scene(volume, stars, sprites)
         else:
             if native_photometry and isinstance(volume, NebulaVolume):
@@ -1256,7 +1393,7 @@ def _render_volume_video(
                     first_frame = frame
                 if index in key_indices:
                     key_frames[f"frame_{index:03d}.png"] = frame
-                if index == peak and sample_name.casefold() == "ngc7000":
+                if index == peak and not multiplane and sample_name.casefold() == "ngc7000":
                     if center_peak_crop:
                         crop = frame[round(0.265 * height):round(0.735 * height),
                                      round(0.285 * width):round(0.715 * width)]
@@ -1299,9 +1436,9 @@ def _render_volume_video(
         "max_lateral_eye_x": max(abs(pose.eye[0]) for pose in path.poses),
         "lateral_eye_x_span": max(pose.eye[0] for pose in path.poses) - min(pose.eye[0] for pose in path.poses),
     }
-    if hd:
+    if hd or multiplane:
         metrics.update(
-            backend=WgpuHdCloudRenderer.backend_name, adapter=adapter, gpu_render_readback_sec=sum(frame_times),
+            backend=renderer_type.backend_name, adapter=adapter, gpu_render_readback_sec=sum(frame_times),
             sprite_count=0 if sprites is None else len(sprites.star_indices),
         )
     elif isinstance(volume, GaussianNebulaCloud):

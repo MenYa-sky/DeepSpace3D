@@ -21,6 +21,7 @@ from .camera_paths import (
     CAMERA_TEMPLATES,
     build_camera_template,
     build_interstellar_flythrough_path,
+    build_nebula_canyon_path,
     build_nasa_flythrough_path,
     build_safe_cinematic_path,
     build_starship_voyage_path,
@@ -31,6 +32,7 @@ from .camera_paths import (
 )
 from .io_loader import load_image_rgb_float32, load_sample_dir
 from .hd_cloud import HdCloudConfig, HdNebulaCloud, build_hd_nebula_cloud
+from .multiplane_nebula import MultiplaneLayer, MultiplaneNebulaCloud, build_multiplane_nebula, is_widefield_nebula
 from .nebula_depth import (
     DepthThicknessMaps,
     LocalEdit,
@@ -60,6 +62,7 @@ if TYPE_CHECKING:
     from .batch_queue import BatchJobResult, run_batch_projects
     from .pipeline import apply_local_edits_to_scene, render_auxiliary_view, render_preview_sequence
     from .renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
+    from .renderers.wgpu_multiplane_renderer import MultiplaneRenderConfig, WgpuMultiplaneRenderer
     from .renderers.wgpu_volume_renderer import VolumeRenderConfig, WgpuVolumeRenderer
     from .stereo_export import StereoExportConfig, export_anaglyph, export_stereo_sbs, export_wiggle_gif
 
@@ -90,6 +93,7 @@ __all__ = [
     "build_interstellar_flythrough_path",
     "build_safe_cinematic_path",
     "build_starship_voyage_path",
+    "build_nebula_canyon_path",
     "build_volume_orbit_path",
     "build_volume_turntable_path",
     "estimate_salient_focus",
@@ -120,6 +124,12 @@ __all__ = [
     "HdCloudConfig",
     "HdNebulaCloud",
     "build_hd_nebula_cloud",
+    "MultiplaneLayer",
+    "MultiplaneNebulaCloud",
+    "build_multiplane_nebula",
+    "is_widefield_nebula",
+    "MultiplaneRenderConfig",
+    "WgpuMultiplaneRenderer",
     "apply_local_edits_to_scene",
     "render_auxiliary_view",
     "render_preview_sequence",
@@ -153,6 +163,8 @@ def __getattr__(name: str):
         from .renderers import wgpu_gaussian_renderer as renderer
     elif name in ("HdCloudRenderConfig", "WgpuHdCloudRenderer"):
         from .renderers import wgpu_hd_cloud_renderer as renderer
+    elif name in ("MultiplaneRenderConfig", "WgpuMultiplaneRenderer"):
+        from .renderers import wgpu_multiplane_renderer as renderer
     elif name in ("VolumeRenderConfig", "WgpuVolumeRenderer"):
         from .renderers import wgpu_volume_renderer as renderer
     elif name in ("apply_local_edits_to_scene", "render_auxiliary_view", "render_preview_sequence"):

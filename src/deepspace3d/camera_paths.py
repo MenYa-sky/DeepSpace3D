@@ -10,6 +10,7 @@ import numpy as np
 from scipy.interpolate import BPoly
 
 from .contracts import CameraPath, CameraPose, default_camera_z, look_at
+from .multiplane_nebula import _LAYER_DEPTHS, _RELIEF_AMPLITUDES
 
 
 CAMERA_TEMPLATES = (
@@ -806,6 +807,67 @@ def build_starship_voyage_path(
             descent = _ease_between(t, middle, exit)
             z = -penetration_depth * (descent - coast)
             pose = replace(pose, eye=(*pose.eye[:2], pose.eye[2] + z), target=(*target_xy, z))
+        poses.append(pose)
+    return CameraPath(poses, fps)
+
+
+def build_nebula_canyon_path(
+    num_frames: int = 360,
+    fps: int = 30,
+    fov_y_deg: float = 45.0,
+    focus_xy: tuple[float, float] = (0.0, 0.0),
+    sweep_deg: float = 26.0,
+    *,
+    aspect: float = 1.5,
+) -> CameraPath:
+    """Start on the original photo rays, dive inward and sweep along the canyon wall."""
+    if num_frames < 2 or fps < 1:
+        raise ValueError("At least two frames and positive FPS are required")
+    if len(focus_xy) != 2 or not all(map(math.isfinite, (*focus_xy, sweep_deg))) or not 0.0 < aspect < math.inf:
+        raise ValueError("Focus and sweep must be finite, and aspect must be positive and finite")
+    home_z = default_camera_z(fov_y_deg)
+    entry, exit = 0.40, 0.85
+    # Shared velocities and accelerations keep the dive continuous at each cut.
+    distance = BPoly.from_derivatives(
+        (0.0, entry, exit, 1.0), ((1.0, -0.06, -2.0), (0.55, -0.24, 1.15),
+                                  (0.505, -0.075, -0.12), (0.495, 0.0, 0.0)),
+    )
+    lateral = min(1.0, aspect / 1.25)
+    start_yaw = -math.radians(min(28.0, max(0.0, sweep_deg))) * lateral / 2.0
+    focus_x = float(np.clip(focus_xy[0], -0.5 * aspect, 0.5 * aspect))
+    focus_y = min(0.52, max(-0.52, focus_xy[1]))
+    base_z, relief = _LAYER_DEPTHS[0], _RELIEF_AMPLITUDES[0]
+    half_height = 1.0 - (base_z - relief) / home_z
+    low = (-aspect * half_height, -half_height, base_z - relief)
+    high = (aspect * half_height, half_height, base_z + relief)
+    poses = [CameraPose((0.0, 0.0, home_z), (0.0, 0.0, 0.0), fov_y_deg=fov_y_deg)]
+    for t in np.linspace(0.0, 1.0, num_frames)[1:]:
+        dive = _ease_between(t, 0.0, entry)
+        glide = _ease_between(t, entry, exit)
+        coast = _ease_between(t, exit, 1.0)
+        yaw = start_yaw * (dive - 2.0 * glide + 0.28 * coast)
+        pitch = math.radians(-3.0 * dive + 7.5 * glide - 1.5 * coast)
+        roll = math.radians(3.8) * math.sin(math.tau * glide)
+        eye = (focus_x * (0.80 * dive - 0.24 * glide) + lateral * (0.04 * dive + 0.30 * glide + 0.025 * coast),
+               focus_y * (0.80 * dive - 0.24 * glide) - 0.06 * dive + 0.14 * glide,
+               float(distance(t)) * home_z)
+        forward = (math.sin(yaw) * math.cos(pitch), math.sin(pitch), -math.cos(yaw) * math.cos(pitch))
+        right = (math.cos(yaw), 0.0, math.sin(yaw))
+        up = (-math.sin(yaw) * math.sin(pitch), math.cos(pitch), math.cos(yaw) * math.sin(pitch))
+        target = tuple(p + d for p, d in zip(eye, forward))
+        rolled_up = tuple(u * math.cos(roll) + r * math.sin(roll) for u, r in zip(up, right))
+        fov = fov_y_deg - _ease_between(t, 0.0, 0.24) + 8.0 * _ease_between(t, 0.26, 0.69) - 2.0 * coast
+        pose = CameraPose(eye, target, rolled_up, min(74.999, max(2.0, fov)))
+        if not pose_stays_within_frustum(pose, aspect, low, high, 0.0, ray_aligned_home_z=home_z):
+            # Limit the lens cone at the extreme of a sweep or an edge focus.
+            narrow, wide = 0.0, pose.fov_y_deg
+            for _ in range(13):
+                candidate = replace(pose, fov_y_deg=(narrow + wide) / 2.0)
+                if pose_stays_within_frustum(candidate, aspect, low, high, 0.0, ray_aligned_home_z=home_z):
+                    narrow = candidate.fov_y_deg
+                else:
+                    wide = candidate.fov_y_deg
+            pose = replace(pose, fov_y_deg=max(0.01, narrow))
         poses.append(pose)
     return CameraPath(poses, fps)
 
