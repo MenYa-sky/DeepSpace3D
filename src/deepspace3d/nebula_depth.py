@@ -47,6 +47,7 @@ class NebulaDepthConfig:
     chromatic_layering: float = 0.28
     cavity_mode: bool = False
     cavity_center_xy: tuple[float, float] | None = None
+    floating_sky_cut: bool = False
 
     def __post_init__(self) -> None:
         if self.preset not in ("auto", "emission", "reflection", "dark_dust", "galaxy", "remnant"):
@@ -351,6 +352,15 @@ def estimate_nebula_depth_and_thickness(
         ring = (r2 / 2.0) * np.exp(1.0 - 0.5 * r2) * np.clip(0.65 * glow + 2.0 * ridges, 0.0, 1.0)
         shift = -0.24 * bowl * (1.0 - dust)**2 + 0.12 * ring + 0.10 * bowl * dust
         relief += _smooth(shift, max(0.8, 0.006 * short_side))
+    if config.floating_sky_cut and depth_input is None:
+        # Broad relief separates large structures without embossing fine photographic texture.
+        wall = _smooth(dust, max(0.8, 0.012 * short_side))
+        relief += (0.16 if preset == "galaxy" else 0.22) * wall
+        if preset != "galaxy":
+            red, green, blue = cv2.split(rgb)
+            opponent = (red - 0.75 * blue - 0.25 * green) / (np.maximum(red, blue) + 0.10)
+            lobes = np.clip(opponent / 0.55, -1.0, 1.0) * np.clip(1.5 * glow, 0.0, 1.0)
+            relief += 0.08 * _smooth(lobes, max(1.0, 0.045 * short_side)) * (1.0 - wall)
     # Imported planes are normalized pixel values, on the working image grid.
     if depth_input is not None:
         relief = depth_input - 0.5

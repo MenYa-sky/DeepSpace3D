@@ -18,7 +18,6 @@ from .volumetric_nebula import _pull_glow, _smoothstep
 _OVERSCAN = 0.085  # Fraction of the half image extent added to each edge.
 _WHITE_LIMIT = 1.0 - 2.0**-16
 _OPTICAL_LIMIT = -math.log1p(-_WHITE_LIMIT)
-_VEIL_OFFSET = 0.22
 
 
 @dataclass(frozen=True)
@@ -82,6 +81,7 @@ class HdNebulaCloud:
     _photometry: _CloudPhotometry
     edited_depth: np.ndarray
     edited_thickness: np.ndarray
+    veil_offset: float = 0.0
 
     @property
     def depth_map(self) -> np.ndarray:
@@ -113,12 +113,12 @@ def _split_optical(
     return -np.expm1(-np.clip(foreground, 0.0, _OPTICAL_LIMIT)), alpha
 
 
-def _limit_slice_slope(surface: np.ndarray, bevel: float) -> np.ndarray:
+def _limit_slice_slope(surface: np.ndarray, bevel: float, slope: float = 0.42) -> np.ndarray:
     """Round steep relief with upper and lower slope-limited envelopes."""
     height, width = surface.shape
     # Ray-aligned relief can project through itself on a dolly. Bound its
     # world-space slopes while leaving the optical texture at photo resolution.
-    step = 0.42 * (2.0 / height)
+    step = slope * (2.0 / height)
     axes = ((0, np.arange(height, dtype=np.float32)[:, None] * step),
             (1, np.arange(width, dtype=np.float32)[None, :] * step))
 
@@ -181,11 +181,11 @@ def _floating_photometry(
         luma = cv2.cvtColor(target, cv2.COLOR_RGB2GRAY)
         glow = cv2.cvtColor(diffuse, cv2.COLOR_RGB2GRAY)
         outer = _smoothstep((glow - 0.008) / 0.10) * (1.0 - _smoothstep((luma - 0.28) / 0.48))
-        veil_alpha = (0.10 + 0.14 * outer) * outer * strength * support
+        veil_alpha = (0.14 + 0.14 * outer) * outer * strength * support
         optical = _to_optical(target)
         # Move diffuse light forward while solving the rear optical composite
         # through the veil's transmission. The home ray retains its target RGB.
-        emission = np.minimum(veil_alpha[..., None] * _to_optical(diffuse), 0.18 * strength * optical)
+        emission = np.minimum(veil_alpha[..., None] * _to_optical(diffuse), 0.22 * strength * optical)
         veil_rgb = -np.expm1(-emission / np.maximum(veil_alpha[..., None], 1e-7))
         target = -np.expm1(-(optical - emission) / (1.0 - veil_alpha[..., None]))
         back = (_to_optical(underlay) - emission) / (1.0 - veil_alpha[..., None])
@@ -206,7 +206,8 @@ def build_hd_nebula_cloud(
 ) -> HdNebulaCloud:
     """Lift dust lanes and bright crests from a filled, full-resolution underlay."""
     config = config or HdCloudConfig()
-    depth_config = depth_config or NebulaDepthConfig(depth_range=config.depth_range)
+    depth_config = depth_config or NebulaDepthConfig(depth_range=config.depth_range,
+                                                     floating_sky_cut=config.floating_sky_cut)
     rgb = np.asarray(starless, dtype=np.float32)
     maps = estimate_nebula_depth_and_thickness(
         rgb, depth_config, edits=local_edits, star_xy=star_xy,
@@ -235,10 +236,17 @@ def build_hd_nebula_cloud(
         front_spread *= 0.62
     # Limit each envelope wall independently. Intermediate slices are convex
     # combinations of the two walls, so their slopes obey the same bound.
-    main_far = _limit_slice_slope(body_depth - 0.5 * body_spread, bevel)
-    main_near = _limit_slice_slope(body_depth + 0.5 * body_spread, bevel)
-    front_far = main_near
-    front_near = _limit_slice_slope(body_depth + 0.5 * body_spread + front_spread, bevel)
+    slope = 0.32 if config.floating_sky_cut else 0.42
+    main_far = _limit_slice_slope(body_depth - 0.5 * body_spread, bevel, slope)
+    main_near = _limit_slice_slope(body_depth + 0.5 * body_spread, bevel, slope)
+    if config.floating_sky_cut:
+        # Lift the dust matte off the luminous body while preserving its home rays.
+        gap = _smooth(0.07 + 0.17 * photo.front_mask, 2.5 * bevel)
+        front_far = _limit_slice_slope(main_near + gap, bevel, slope)
+        front_near = _limit_slice_slope(main_near + gap + np.minimum(front_spread, 0.34 - gap), bevel, slope)
+    else:
+        front_far = main_near
+        front_near = _limit_slice_slope(body_depth + 0.5 * body_spread + front_spread, bevel)
     main_depth, main_thickness = 0.5 * (main_near + main_far), np.maximum(0.0, main_near - main_far)
     front_depth, front_thickness = 0.5 * (front_near + front_far), np.maximum(0.0, front_near - front_far)
 
@@ -246,8 +254,11 @@ def build_hd_nebula_cloud(
     home_z = default_camera_z(config.fov_y_deg)
     z_min = float(np.min(main_far))
     z_max = float(np.max(front_near))
+    veil_offset = 0.0
     if photo.veil_rgb is not None:
-        z_max += _VEIL_OFFSET * config.cloud_thickness
+        main_z = float(np.max(main_near))
+        veil_offset = max(0.0, min(0.36 + 0.12 * config.veil_strength, 0.62 * home_z - main_z))
+        z_max = max(z_max, main_z + veil_offset)
     if z_max >= home_z:
         raise ValueError("Cloud layers must fit in front of the home camera")
     extent = (1.0 + _OVERSCAN) * (1.0 - z_min / home_z)
@@ -255,5 +266,5 @@ def build_hd_nebula_cloud(
         photo.underlay, photo.foreground, photo.alpha, main_depth, main_thickness,
         front_depth, front_thickness, photo.transmittance,
         aspect, config.fov_y_deg, (-extent * aspect, -extent, z_min), (extent * aspect, extent, z_max), config,
-        maps.dust_mask, photo, maps.depth, maps.thickness,
+        maps.dust_mask, photo, maps.depth, maps.thickness, veil_offset,
     )

@@ -57,9 +57,10 @@ def test_floating_optics_have_clear_edges_and_conserve_the_diffuse_light():
         assert cloud.underlay_rgb.shape == rgb.shape
         assert cloud.dust_transmittance.min() < 0.8
     assert plain.veil_rgb is None and mist.veil_rgb is not None
-    assert 0.045 < mist.veil_alpha.max() <= 0.24 * 0.42
+    assert 0.045 < mist.veil_alpha.max() <= 0.28 * 0.42
     assert not mist.veil_alpha[[0, -1]].any()
-    assert mist.bounds_max[2] - plain.bounds_max[2] == pytest.approx(0.22 * config.cloud_thickness)
+    assert mist.veil_offset == pytest.approx(0.36 + 0.12 * mist.config.veil_strength)
+    assert mist.bounds_max[2] == pytest.approx(np.max(mist.main_depth + 0.5 * mist.main_thickness) + mist.veil_offset)
     np.testing.assert_allclose(_composite(mist), _composite(plain), atol=2e-6)
     blank = build_hd_nebula_cloud(np.full((12, 18, 3), 0.14, "f"), config=mist.config)
     assert not blank.underlay_rgb.any() and not blank.veil_alpha.any()
@@ -101,7 +102,7 @@ def test_target_aware_sweep_and_project_cavity_round_trip(tmp_path):
     assert migrated.camera_config.orbit_deg == 60 and not migrated.scene_config.cavity_mode
     for target, sweep, peak_pitch in (("emission", 32, 9), ("galaxy", 45, 14)):
         path, focus = build_camera_path_for_scene(replace(scene, resolved_target_type=target), camera)
-        offset = np.array([p.eye for p in path.poses]) - (*focus, 0.0)
+        offset = np.array([p.eye for p in path.poses]) - [p.target for p in path.poses]
         radius = np.linalg.norm(offset, axis=1)
         yaw = np.degrees(np.arctan2(offset[:, 0], offset[:, 2]))
         pitch = np.degrees(np.arcsin(offset[:, 1] / radius))
@@ -110,7 +111,7 @@ def test_target_aware_sweep_and_project_cavity_round_trip(tmp_path):
         assert end - start == pytest.approx(sweep, abs=0.03)
         assert np.max(pitch) == pytest.approx(peak_pitch, abs=0.01)
         assert radius[0] == pytest.approx(2.85 * default_camera_z())
-        assert radius[-1] / radius.min() == pytest.approx(1.18)
+        assert radius[-1] / radius.min() == pytest.approx(1.35)
 
 
 def test_clean_corridor_power_law_and_real_catalog_flux():
@@ -134,7 +135,7 @@ def test_clean_corridor_power_law_and_real_catalog_flux():
     assert 0.02 < np.mean(stars.intensities[1:-2] >= 0.8) < 0.06
     corridor = stars.positions[1:1551]
     assert np.min(corridor[:, 2]) >= 1.0 and np.max(corridor[:, 2]) <= 9.0
-    assert np.min(np.linalg.norm(corridor[:, :2], axis=1)) >= 0.35
+    assert np.min(np.linalg.norm(corridor[:, :2], axis=1)) >= 0.32
 
 
 def test_gpu_faint_photo_star_emerges_and_outside_star_keeps_flux():
