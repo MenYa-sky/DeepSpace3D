@@ -1,4 +1,4 @@
-"""Photo-sampled anisotropic stellar disks and nebular emission and dust ribbons."""
+"""Photo-sampled volumes for inclined galaxies and nebular emission and dust."""
 
 from __future__ import annotations
 
@@ -7,11 +7,13 @@ import math
 
 import cv2
 import numpy as np
+from scipy.ndimage import map_coordinates
 from scipy.spatial.transform import Rotation
+from scipy.special import ndtr, ndtri
 
 from .contracts import default_camera_z
-from .nebula_depth import _weighted_ellipse, estimate_nebula_depth_and_thickness
-from .volume_grid import _LUMA, _as_starless, _floating_signal
+from .nebula_depth import _smooth, _weighted_ellipse, estimate_nebula_depth_and_thickness
+from .volume_grid import _LUMA, _as_starless, _floating_signal, _smoothstep
 
 
 @dataclass(frozen=True)
@@ -63,7 +65,7 @@ def _samples(weights, count, rng):
     return ids, spacing
 
 
-def _disk_surface(luma, support):
+def _disk_surface(luma, support, signal):
     h, w = luma.shape
     (cx, cy), variances, axes = _weighted_ellipse(luma * support)
     minor, major = np.sqrt(np.maximum(variances, 1))
@@ -75,9 +77,69 @@ def _disk_surface(luma, support):
     y, x = np.ogrid[:h, :w]
     offset = axis[0] * (x - cx) + axis[1] * (y - cy)
     large = axes[0, 1] * (x - cx) + axes[1, 1] * (y - cy)
-    radius_sq = large**2 + (offset / cosine)**2
-    bulge = np.exp(-0.5 * radius_sq / max(1.0, 0.28 * major)**2)
-    return (offset * slope * 2 / h).astype('f'), (0.026 + 0.42 * major / h * bulge).astype('f')
+    radius = (np.hypot(large, offset / cosine) / major).astype('f')
+    plane = (offset * slope * 2 / h).astype('f')
+    bulge = np.sqrt(np.maximum(1 - (radius / 0.34)**2, 0))
+    disk = 0.075 * (1 - 0.65 * _smoothstep((radius - 1.65) / 1.55))
+    # The profile is specified perpendicular to the disk. Convert to vertical
+    # offsets at fixed photo coordinates, with a cap for nearly edge-on photos.
+    thickness = np.hypot(disk, 0.38 * major / h * bulge) / max(0.72, cosine)
+
+    local = _smooth(luma, max(0.8, h * 0.006))
+    broad = _smooth(luma, max(2.0, h * 0.026))
+    ridge = _smoothstep((local - broad) / (0.004 + 0.30 * broad))
+    color = _smooth(np.ptp(signal, axis=2), max(1.0, h * 0.009))
+    color = _smoothstep(color / (0.006 + broad))
+    azimuth = np.arctan2(offset / cosine, large).astype('f')
+    warp = 0.04 * np.sin(azimuth) * _smoothstep((radius - 0.45) / 1.2)
+    waves = 0.05 * np.sin(2 * azimuth - 2.2 * np.log1p(radius)) * ridge * (0.5 + 0.5 * color)
+    midplane = plane + warp
+    depth = midplane + _smoothstep((radius - 0.34) / 0.24) * waves
+    dust = _smoothstep((broad - local) / (0.008 + 0.36 * broad)) * _smoothstep(broad / 0.023)
+    return depth, thickness, bulge, midplane, dust
+
+
+def _nebula_cavity(luma, signal, dust):
+    """Separate the ionization front, reflected light and the foreground dust."""
+    h = luma.shape[0]
+    broad = _smooth(luma, max(1.2, 0.023 * h))
+    norm = broad / max(0.025, float(np.percentile(broad, 99.8)))
+    core = _smoothstep((norm - 0.55) / 0.37)
+    rim = _smoothstep((norm - 0.18) / 0.37) * (1 - core)
+    red, _, blue = signal.transpose(2, 0, 1)
+    contrast = _smooth(blue - red, max(1.2, 0.023 * h))
+    reflect = _smoothstep((contrast - 0.015 * broad) / (0.002 + 0.34 * broad))
+    curtains = _smoothstep((-contrast - 0.05 * broad) / (0.004 + 0.52 * broad))
+    # Keep the ionization front continuous across its color changes.
+    lobes = (0.27 * reflect - 0.12 * curtains) * (1 - 0.85 * np.maximum(core, rim))
+    depth = _smooth(0.15 * rim - 0.28 * core + lobes + 0.35 * dust, max(1.2, 0.03 * h))
+    # Limit steep local features without reducing the separation of distant lobes.
+    def lower_envelope(surface):
+        for axis, count in enumerate(surface.shape):
+            ramp = np.arange(count, dtype=np.float32) * (0.4499 * 2 / h)
+            ramp = ramp[:, None] if axis == 0 else ramp
+            forward = np.minimum.accumulate(surface - ramp, axis=axis) + ramp
+            backward = np.flip(np.minimum.accumulate(np.flip(surface + ramp, axis=axis), axis=axis), axis=axis) - ramp
+            surface = np.minimum(forward, backward)
+        return surface
+
+    depth = _smooth(0.5 * (lower_envelope(depth) - lower_envelope(-depth)), max(1, 0.006 * h))
+    return depth, core, rim
+
+
+def _cloud_offsets(row, col, h, w, rng):
+    """Populate interleaved strata with coherent 3D displacement and local scatter."""
+    strata = rng.choice([-0.43, 0.0, 0.43], size=len(row), p=[0.27, 0.46, 0.27])
+    phase = np.zeros(len(row))
+    for frequency, amplitude in ((5, 0.24), (13, 0.12)):
+        width = max(2, round(w * frequency / h))
+        noise = rng.uniform(-1, 1, (frequency, frequency, width))
+        coords = ((strata + 0.5) * (frequency - 1), row / h * (frequency - 1), col / w * (width - 1))
+        phase += amplitude * map_coordinates(noise, coords, order=3, mode="reflect")
+    center = strata + phase
+    low = ndtr((-1 - center) / 0.34)
+    high = ndtr((1 - center) / 0.34)
+    return center + 0.34 * ndtri(rng.uniform(low, high))
 
 
 def build_gaussian_cloud(
@@ -117,24 +179,25 @@ def build_gaussian_cloud(
     angle = 0.5 * np.arctan2(cv2.GaussianBlur(2 * gx * gy, (0, 0), 1.4),
                               cv2.GaussianBlur(gx*gx - gy*gy, (0, 0), 1.4)) + np.pi / 2
     detail = 0.35*luma + 0.95*gradient + 0.55*np.abs(hp @ _LUMA)
-    dust_count = 0
     if mode == "galaxy_disk":
-        depth, thickness = _disk_surface(luma, support)
+        depth, thickness, bulge, midplane, dust = _disk_surface(luma, support, signal)
         detail += 0.35 * np.ptp(signal, axis=2)
     else:
         maps = estimate_nebula_depth_and_thickness(rgb, depth_input=working_map(depth_input),
                                                     thickness_input=working_map(thickness_input))
-        # Low-frequency relief carries the sheet. Photographic high frequencies stay in radiance.
-        depth = cv2.GaussianBlur(maps.depth, (0, 0), max(1.2, 0.018 * h))
-        if depth_input is None:
-            depth *= 0.64
         thickness = maps.thickness
         dust = maps.dust_mask
-        dust_weight = support * np.maximum(dust - 0.25, 0)**2
-        if dust_weight.any():
-            dust_count = cfg.base_count // 8
+        if depth_input is None:
+            depth, core, rim = _nebula_cavity(luma, signal, dust)
+            if thickness_input is None:
+                thickness = 0.065 + 1.24 * _smooth(thickness, max(1.0, 0.010 * h))
+                thickness *= 1 - 0.28 * core + 0.16 * rim
+        else:
+            depth = _smooth(maps.depth, max(1.2, 0.03 * h))
         detail += 0.35 * cv2.magnitude(cv2.Sobel(dust, cv2.CV_32F, 1, 0),
                                        cv2.Sobel(dust, cv2.CV_32F, 0, 1))
+    dust_weight = support * np.maximum(dust - 0.25, 0)**2
+    dust_count = cfg.base_count // 8 if dust_weight.any() else 0
     rng = np.random.default_rng(cfg.seed)
     body_count = cfg.base_count - dust_count
     base = support * (0.035 + np.sqrt(luma))
@@ -149,26 +212,34 @@ def build_gaussian_cloud(
     body = slice(0, body_count)
     lane = slice(body_count, cfg.base_count)
     fine = slice(cfg.base_count, None)
-    # Four depth strata for diffuse gas. Detail belongs to a continuous front surface.
-    offsets = np.full(len(ids), 0.52)
-    offsets[body] = ((rng.permutation(body_count) % 4 + rng.random(body_count)) / 4 - 0.5) * 2
-    offsets[lane] = 0.72
+    offsets = np.empty(len(ids))
+    offsets[body] = 2 * (rng.permutation(body_count) + rng.random(body_count)) / body_count - 1
+    if mode == "galaxy_disk":
+        volume_bulge = bulge[row, col]
+        red, green, blue = signal[row[fine], col[fine]].T
+        hii = _smoothstep((np.minimum(red, blue) - green) / (0.008 + 0.35 * green))
+        offsets[fine] = np.clip(rng.normal(0, 0.32 + 0.10 * volume_bulge[fine])
+                                + 0.45 * hii * rng.uniform(-1, 1, cfg.detail_count), -1, 1)
+        offsets[lane] = np.clip(rng.normal(0, 0.10, dust_count), -0.25, 0.25)
+    else:
+        offsets[fine] = _cloud_offsets(row[fine], col[fine], h, w, rng)
+        offsets[lane] = np.clip(rng.normal(0.78, 0.12, dust_count), 0.35, 1)
     z = depth[row, col] + local_width * offsets
+    if mode == "galaxy_disk":
+        z[lane] = midplane[row[lane], col[lane]] + local_width[lane] * offsets[lane]
     x = (col + rng.random(len(ids)) - w/2) * pixel
     y = (h/2 - row - rng.random(len(ids))) * pixel
     if mode == "nebula":
-        # Preserve the home-camera image across sheet relief and body strata.
+        # Preserve the home-camera image across all cloud strata.
         distance_scale = 1 - z / default_camera_z(cfg.fov_y_deg)
         x *= distance_scale
         y *= distance_scale
     positions = np.column_stack((x, y, z)).astype('f')
 
-    # Lift image tangents into the smoothed macroscopic sheet; clamp slope so bright cores never form radial spikes.
-    surface = depth + 0.52 * cfg.thickness_scale * thickness
-    if mode == "nebula":
-        surface = cv2.GaussianBlur(surface, (0, 0), max(2.0, 0.025 * h))
-    dzdx = np.clip(cv2.Sobel(surface, cv2.CV_32F, 1, 0, scale=1/(8*pixel))[row, col], -0.65, 0.65)
-    dzdy = np.clip(-cv2.Sobel(surface, cv2.CV_32F, 0, 1, scale=1/(8*pixel))[row, col], -0.65, 0.65)
+    # Orient fine splats along the projected filaments and low-frequency relief.
+    limit = 0.45 if mode == "nebula" else 0.65
+    dzdx = np.clip(cv2.Sobel(depth, cv2.CV_32F, 1, 0, scale=1/(8*pixel))[row, col], -limit, limit)
+    dzdy = np.clip(-cv2.Sobel(depth, cv2.CV_32F, 0, 1, scale=1/(8*pixel))[row, col], -limit, limit)
     theta = angle[row, col]
     tx, ty = np.cos(theta), -np.sin(theta)
     tangent = np.column_stack((tx, ty, dzdx*tx + dzdy*ty))
@@ -181,13 +252,22 @@ def build_gaussian_cloud(
     radius = pixel * np.clip(spacing, 0.45, max(4, h * 0.025))
     stretch = np.full(len(ids), 1.2)
     stretch[fine] = 1.45
-    scales = np.column_stack((radius * stretch * np.minimum(lift, 1.35), radius / stretch, radius * 0.55))
-    scales[body, 2] = np.minimum(np.maximum(scales[body, 2], 0.05 * local_width[body]), radius[body] * 2.2)
-    radiance = np.maximum(0, signal[row, col] + 0.58 * hp[row, col])
+    if mode == "galaxy_disk":
+        depth_scale = 0.58 + 0.82 * volume_bulge
+        depth_scale[lane] = 0.45
+    else:
+        depth_scale = 1.0 + 0.40 * np.abs(offsets) + 0.40 * np.clip(local_width / 0.32, 0, 1)
+        depth_scale[body] = np.clip(0.06 * local_width[body] / radius[body], 0.85, 1.8)
+        depth_scale[lane] = 0.70
+    scales = np.column_stack((radius * stretch * np.minimum(lift, 1.35), radius / stretch, radius * depth_scale))
+    contrast = 0.80 if mode == "galaxy_disk" else 0.58
+    radiance = np.maximum(0, signal[row, col] + contrast * hp[row, col])
+    if mode == "galaxy_disk":
+        radiance *= 1 + 0.13 * volume_bulge[:, None]
     # Invert the display shoulder through the midtones, keeping a finite HDR peak.
     colors = 1.30 * radiance / np.maximum(0.14, 1 - radiance)
     colors[lane] *= 0.04
-    alpha = np.full(len(ids), 0.72, np.float32)
+    alpha = np.full(len(ids), 0.72 if mode == "galaxy_disk" else 0.62, np.float32)
     alpha[body] = 0.42
     if dust_count:
         alpha[lane] = 0.25 + 0.4 * dust[row[lane], col[lane]]

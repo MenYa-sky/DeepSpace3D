@@ -80,7 +80,15 @@ def test_corridor_depth_and_full_sky_are_seeded_from_donor_colors():
     assert np.all(np.linalg.norm(corridor[:, :2], axis=1) >= 0.22)
     assert np.all((corridor[:, 2] >= 0.8) & (corridor[:, 2] <= 9.0))
     assert np.ptp(corridor[:, 2]) > 8.0
-    np.testing.assert_allclose(np.unique(field.radii[2:3202]), 2.25 * stars.radii / pipeline.default_camera_z())
+    close, wide = corridor[:320], corridor[320:]
+    assert np.all((close[:, 2] >= 1.2) & (close[:, 2] <= 9.0))
+    close_radius = np.linalg.norm(close[:, :2], axis=1)
+    assert np.all((close_radius >= 0.35) & (close_radius <= 1.8))
+    # Under the centered approach, the foreground stars grow and move outward.
+    paired = close[(close[:, 2] > 1.2) & (close[:, 2] < 4.5)]
+    assert np.median((7.2 - paired[:, 2]) / (5.0 - paired[:, 2])) > 1.8
+    assert len(wide) == 2880
+    np.testing.assert_allclose(np.unique(field.radii[322:3202]), 2.25 * stars.radii / pipeline.default_camera_z())
     assert np.all((np.linalg.norm(sky, axis=1) >= 5.5) & (np.linalg.norm(sky, axis=1) <= 16.0))
     assert abs((sky > 0).mean(axis=0) - 0.5).max() < 0.04
     np.testing.assert_array_equal(np.unique(field.colors, axis=0), np.unique(stars.colors, axis=0))
