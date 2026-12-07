@@ -116,11 +116,10 @@ def test_cloud_only_rebuild_and_auxiliary_views(sample_layers, monkeypatch):
         render_auxiliary_view(edited, "invalid")
 
 
-def test_offscreen_workbench_layers_and_brush(sample_layers, monkeypatch):
+def test_offscreen_workbench_layers_and_auxiliary_views(sample_layers, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QEventLoop, QMimeData, QPoint, QPointF, Qt, QTimer, QUrl
     from PySide6.QtGui import QDragEnterEvent, QDropEvent, QImage
-    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton
     from deepspace3d.ui.workbench import DeepSpaceWorkbench
 
@@ -138,7 +137,7 @@ def test_offscreen_workbench_layers_and_brush(sample_layers, monkeypatch):
             timer.setSingleShot(True)
             timer.timeout.connect(loop.quit)
             job.finished.connect(loop.quit)
-            if not job.isFinished():
+            if not job.wait(0):
                 timer.start(20_000)
                 loop.exec()
             app.processEvents()
@@ -180,55 +179,16 @@ def test_offscreen_workbench_layers_and_brush(sample_layers, monkeypatch):
         wait_for_job()
         base = window.scene
         assert base is not None and base.sprite_count > 0
-        assert window.interaction_mode.isEnabled()
-        window.interaction_mode.setCurrentText("深度笔刷")
-        window.brush_action.setCurrentText("后推拉远 (-深度)")
-        rect = window.preview.image_rect()
-        start = QPoint(round(rect.left() + rect.width() * 0.45), round(rect.center().y()))
-        end = QPoint(round(rect.left() + rect.width() * 0.64), start.y())
-        QTest.mouseMove(window.preview, start)
-        assert window.preview._brush_hover is not None
-        QTest.mousePress(window.preview, left, pos=start)
-        QTest.mouseMove(window.preview, end)
-        QTest.mouseRelease(window.preview, left, pos=end)
-        edits = window.local_edits
-        assert 1 < len(edits) < 12
-        for a, b in zip(edits, edits[1:]):
-            assert (b.cx - a.cx) * rect.width() / rect.height() >= 0.35 * a.radius - 1e-8
-        assert edits[0].depth_delta == -0.16 and window.preview.brush_edits == edits
-        assert window._manual_focus is None
-
-        window.undo_button.click()
-        assert window.local_edits == () and window.redo_button.isEnabled()
-        window.redo_button.click()
-        assert window.local_edits == edits
-        window.clear_brush_button.click()
-        assert window.local_edits == () and window.preview.brush_edits == ()
-        window.undo_button.click()
-        assert window.local_edits == edits
-
         window.view_selector.setCurrentText("暗尘埃掩膜")
         np.testing.assert_array_equal(preview_rgb(), render_auxiliary_view(base, "dust"))
         window.view_selector.setCurrentText("深度图")
         original_depth = preview_rgb()
         np.testing.assert_array_equal(original_depth, render_auxiliary_view(base, "depth"))
-        window.apply_sculpt_button.click()
-        assert window._job is not None and not window.apply_sculpt_button.isEnabled()
-        wait_for_job()
-        assert window.scene is not base and window.scene.stars is base.stars
-        assert window.view_selector.currentText() == "深度图" and window.export_button.isEnabled()
-        assert not np.array_equal(preview_rgb(), original_depth)
-        np.testing.assert_array_equal(preview_rgb(), render_auxiliary_view(window.scene, "depth"))
+        window.view_selector.setCurrentText("厚度图")
+        np.testing.assert_array_equal(preview_rgb(), render_auxiliary_view(base, "thickness"))
         window.view_selector.setCurrentText("星云预览")
-        assert window._camera_preview is not None and window.preview._pose is None
-        np.testing.assert_array_equal(preview_rgb(), window._camera_preview[0])
-
-        window.clear_brush_button.click()
-        window.apply_sculpt_button.click()
-        assert not window.close()
-        wait_for_job()
-        np.testing.assert_array_equal(window.scene.volume.main_depth, base.volume.main_depth)
-        assert not window.isVisible()
+        assert window.preview._pose is None and window.export_button.isEnabled()
+        np.testing.assert_array_equal(preview_rgb(), base.reference_preview)
     finally:
         if window._job is not None:
             window._job.wait()

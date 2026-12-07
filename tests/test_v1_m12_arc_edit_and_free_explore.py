@@ -172,10 +172,7 @@ def test_drag_markers_and_midpoint_in_workbench(window, mode, count):
     cfg = w._camera_config()
     assert pixel(points[1]) == end
     assert points[0] == POINTS[0]
-    if count == 3:
-        assert cfg.focus_points == points and w.point_list.currentRow() == 1
-    else:
-        assert cfg.focus_b_xy == points[1]
+    assert cfg.focus_points == points and w.point_list.currentRow() == 1
 
     leg = count - 2
     start = pixel(sample_focus_arc(points, 2)[leg*2 + 1])
@@ -220,7 +217,6 @@ def test_workbench_explore_idle_capture_and_release(window, tmp_path, monkeypatc
 
     monkeypatch.setattr(pipeline, "WgpuHdCloudRenderer", TrackedRenderer)
     w, canvas = window, window.preview
-    w.interaction_mode.setCurrentIndex(1)
     w.explore_button.click()
     assert w.explore_safe.isChecked() and w.explore_bar.isVisible()
     assert len(frames) == len(uploaded) == 1 and not w._explore_timer.isActive()
@@ -253,9 +249,9 @@ def test_workbench_explore_idle_capture_and_release(window, tmp_path, monkeypatc
     assert "不能覆盖" in w.statusBar().currentMessage() and len(uploaded) == 2
     QTest.keyClick(canvas, Qt.Key.Key_R)
     assert frames[-1][1] == home
-    w.explore_button.click()
+    w.explore_exit_button.click()
     assert closed == [uploaded[1], uploaded[0]]
-    assert canvas.brush_mode and canvas.show_guides and not w.explore_bar.isVisible()
+    assert w.focus_mode_button.isChecked() and canvas.show_guides and not w.explore_bar.isVisible()
     w.explore_button.click()
     w._source_loaded(None, None)
     assert closed[-1] is uploaded[-1] and not w.explore_button.isEnabled()

@@ -195,46 +195,39 @@ def test_offscreen_workbench_presets_snapshots_stereo_and_batch(tmp_path: Path, 
     try:
         window.show()
         assert [window.control_tabs.tabText(i) for i in range(window.control_tabs.count())] == [
-            "场景与深度", "运镜与调色", "导出与批量",
+            "素材与重建", "运镜与调色", "导出与批量",
         ]
         window._source_loaded(source, rgb)
         window.use_gaia.setChecked(False)
         window.preset_combo.setCurrentIndex(window.preset_combo.findData("dark_dust"))
         window.apply_preset_button.click()
-        assert window.depth_samples.currentData() == 18 and window.camera_mode.currentData() == "s_glide"
+        assert window.depth_samples.currentData() == 18 and window.camera_mode.currentData() == "elliptical"
         window.build_button.click()
         wait_for_job()
-        window._start_stroke(0.4, 0.6)
-        window._finish_stroke()
-        edits = window.local_edits
         window._pick_focus(-0.2, 0.1)
         window.control_tabs.setCurrentIndex(1)
         window.save_snapshot_a_button.click()
-        window.undo_button.click()
-        window.brush_radius.setValue(14)
         window.preset_combo.setCurrentIndex(window.preset_combo.findData("dual_cinema"))
         window.apply_preset_button.click()
         window.exposure.setValue(132)
         window.contrast.setValue(109)
         window.saturation.setValue(118)
         window.dof_strength.setValue(48)
-        window._pick_focus_b(0.3, -0.15)
+        window._pick_focus(0.3, -0.15)
         grade = window._camera_config().post_process
         window.save_snapshot_b_button.click()
         wait_for_job()
         window.toggle_snapshot_button.click()
         assert window._job is None and window.depth_range.value() == 95
-        assert window.local_edits == edits and not window.redo_button.isEnabled()
         defaults = PostProcessConfig(closeup_sharpen=0.35, micro_filament=0.28)
         assert window._camera_config().post_process == defaults
         window.toggle_snapshot_button.click()
         assert window._job is None
-        assert window.local_edits == () and window.redo_button.isEnabled()
-        assert window.brush_radius.value() == 14 and window.depth_range.value() == 88
+        assert window.depth_range.value() == 88
         assert window._camera_config().post_process == grade == replace(
             defaults, exposure=1.32, contrast=1.09, saturation=1.18, dof_strength=0.48,
         )
-        assert window._camera_config().focus_b_xy == (0.3, -0.15)
+        assert window._camera_config().focus_points == ((0.3, -0.15),)
         window.toggle_snapshot_button.click()
         window.toggle_snapshot_button.click()
         assert window._job is None

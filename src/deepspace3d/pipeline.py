@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
@@ -171,6 +171,10 @@ class PreparedVolumeScene:
     photo_star_count: int = 0
     local_edits: tuple[LocalEdit, ...] = ()
     _starship_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    _starship_cached: PreparedVolumeScene | None = field(default=None, init=False, repr=False, compare=False)
+    _starship_preview_cached: tuple[int, PreparedVolumeScene] | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
 
     @cached_property
     def _starship_focus(self) -> tuple[float, float]:
@@ -181,8 +185,14 @@ class PreparedVolumeScene:
     def default_camera_focus(self, camera_mode: str) -> tuple[float, float]:
         return self._starship_focus if camera_mode == "starship_voyage" else self.auto_focus_xy
 
-    @cached_property
+    @property
     def _starship_scene(self) -> PreparedVolumeScene:
+        return _get_starship_scene(self)
+
+    def _build_starship_scene(
+        self, cancel_event: threading.Event | None = None, *, working_edge: int | None = None,
+    ) -> PreparedVolumeScene:
+        check_cancelled(cancel_event)
         if self.starless_working is None:
             raise ValueError("Starship voyage requires the prepared starless image")
         start = time.perf_counter()
@@ -192,19 +202,36 @@ class PreparedVolumeScene:
         hd = self.hd_config or HdCloudConfig(fov_y_deg=fov, seed=self.stars.seed)
         depth = replace(depth, cavity_mode=depth.cavity_mode or target == "emission")
         hd = replace(hd, floating_sky_cut=True, veil_strength=0.0 if target == "galaxy" else 0.42)
+        rgb, star_xy = self.starless_working, self.star_peak_xy
+        depth_input, thickness_input = self.depth_input, self.thickness_input
+        if working_edge is not None:
+            h, w = rgb.shape[:2]
+            scale = working_edge / max(h, w)
+            size = max(1, round(w * scale)), max(1, round(h * scale))
+            rgb = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
+            if star_xy is not None:
+                star_xy = (star_xy + 0.5) * np.float32((size[0] / w, size[1] / h)) - 0.5
+            if depth_input is not None:
+                depth_input = cv2.resize(depth_input, size, interpolation=cv2.INTER_AREA)
+            if thickness_input is not None:
+                thickness_input = cv2.resize(thickness_input, size, interpolation=cv2.INTER_AREA)
+        check_cancelled(cancel_event)
         volume = build_hd_nebula_cloud(
-            self.starless_working, star_xy=self.star_peak_xy, depth_config=depth, config=hd,
-            depth_input=self.depth_input, thickness_input=self.thickness_input, local_edits=self.local_edits,
+            rgb, star_xy=star_xy, depth_config=depth, config=hd,
+            depth_input=depth_input, thickness_input=thickness_input, local_edits=self.local_edits,
         )
+        check_cancelled(cancel_event)
         sources = ()
         if self.gaia_requested and self.wcs_center_radec and self.wcs_fov_deg:
             sources = query_widefield_catalog_stars(*self.wcs_center_radec, inner_fov_deg=self.wcs_fov_deg,
-                                                    cache_dir=_ROOT / ".cache" / "gaia")
+                                                    cache_dir=_ROOT / ".cache" / "gaia", cancel_event=cancel_event)
+        check_cancelled(cancel_event)
         stars = augment_starship_corridor_starfield(
             self.stars, aspect=self.aspect, fov_y_deg=fov, seed=self.stars.seed, widefield_sources=sources,
             field_center_radec=self.wcs_center_radec, field_fov_deg=self.wcs_fov_deg, sky_to_image=self.sky_to_image,
             optical=True,
         )
+        check_cancelled(cancel_event)
         catalog_count = int(np.count_nonzero(stars.source_codes[self.stars.count:]))
         return replace(self, volume=volume, stars=stars, _native_photometry=False, photo_star_count=self.stars.count,
                        depth_config=depth, hd_config=hd,
@@ -771,12 +798,49 @@ def _build_camera_path(
     return path, focus
 
 
-def _scene_for_camera(scene: PreparedVolumeScene, camera_mode: str) -> PreparedVolumeScene:
+def _get_starship_scene(
+    scene: PreparedVolumeScene, cancel_event: threading.Event | None = None, *, preview_edge: int | None = None,
+) -> PreparedVolumeScene:
+    check_cancelled(cancel_event)
+    if scene._starship_cached is not None:
+        return scene._starship_cached
+    # Give preview reconstruction headroom for the feather and geometry filters.
+    # Cache it separately so a subsequent still or video can use native detail.
+    working_edge = None
+    if preview_edge is not None and scene.starless_working is not None:
+        candidate = max(256, 2 * preview_edge)
+        if candidate < max(scene.starless_working.shape[:2]):
+            working_edge = candidate
+    while not scene._starship_lock.acquire(timeout=0.02):
+        check_cancelled(cancel_event)
+    try:
+        check_cancelled(cancel_event)
+        if scene._starship_cached is not None:
+            return scene._starship_cached
+        cached = scene._starship_preview_cached
+        if working_edge is not None and cached is not None and cached[0] == working_edge:
+            return cached[1]
+        built = scene._build_starship_scene(cancel_event, working_edge=working_edge)
+        check_cancelled(cancel_event)
+        if working_edge is None:
+            object.__setattr__(scene, "_starship_cached", built)
+            object.__setattr__(scene, "_starship_preview_cached", None)
+        else:
+            object.__setattr__(scene, "_starship_preview_cached", (working_edge, built))
+        return built
+    finally:
+        scene._starship_lock.release()
+
+
+def _scene_for_camera(
+    scene: PreparedVolumeScene, camera_mode: str, *, cancel_event: threading.Event | None = None,
+    preview_edge: int | None = None,
+) -> PreparedVolumeScene:
+    check_cancelled(cancel_event)
     if camera_mode == "starship_voyage" and not (
         isinstance(scene.volume, HdNebulaCloud) and scene.volume.config.floating_sky_cut
     ):
-        with scene._starship_lock:
-            return scene._starship_scene
+        return _get_starship_scene(scene, cancel_event, preview_edge=preview_edge)
     return scene
 
 
@@ -796,20 +860,24 @@ def _camera_stars(scene: PreparedVolumeScene, camera_mode: str) -> StarField:
 
 def _render_preview_with_pose(
     scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, progress_t: float, preview_width: int = 960,
+    *, cancel_event: threading.Event | None = None,
 ) -> tuple[np.ndarray, CameraPose]:
     if not 0.0 <= progress_t <= 1.0 or preview_width < 1:
         raise ValueError("progress_t must be in [0, 1] and preview_width must be positive")
+    check_cancelled(cancel_event)
     video_w, video_h = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
     video_aspect = video_w / video_h
     path, focus = _build_camera_path(scene, cam_cfg, video_aspect)
     # Round height up so the preview's ray cone stays inside the export cone.
     height = math.ceil(preview_width / video_aspect)
     pose = path.poses[round(progress_t * (path.num_frames - 1))]
-    scene = _scene_for_camera(scene, cam_cfg.camera_mode)
+    scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event)
     stars = _camera_stars(scene, cam_cfg.camera_mode)
     with preview_renderer(scene, stars, preview_width, height, lightweight=False,
-                          post_process=cam_cfg.post_process, camera_mode=cam_cfg.camera_mode) as (renderer, config):
+                          post_process=cam_cfg.post_process, camera_mode=cam_cfg.camera_mode,
+                          cancel_event=cancel_event) as (renderer, config):
         frame = renderer.render_frame(pose, config)
+        check_cancelled(cancel_event)
     return _grade_frame(frame, cam_cfg.post_process, focus, pose, cam_cfg.camera_mode in ("dual_focus", "multi_focus")), pose
 
 
@@ -836,39 +904,73 @@ def render_preview_sequence(
 ) -> tuple[list[np.ndarray], float]:
     """Render RGB8 samples of the export path and return their real-time playback rate.
 
-    A cancelled render returns an empty sequence and zero FPS.
+    A cancelled render returns an empty sequence and zero FPS. When a cancel
+    event is supplied, native work and progress callbacks run on a worker.
     """
     if preview_width < 2 or max_frames < 1:
         raise ValueError("preview_width must be at least 2 and max_frames must be positive")
-    if cancel_event is not None and cancel_event.is_set():
+    try:
+        check_cancelled(cancel_event)
+        if cancel_event is None:
+            return _render_preview_sequence(scene, cam_cfg, preview_width, max_frames, on_progress, cancel_event)
+
+        # A GPU upload/readback or native image operation can be in flight
+        # when stopped. Let the same thread finish it and release its resources.
+        result = Future()
+        done = threading.Event()
+
+        def render() -> None:
+            try:
+                result.set_result(_render_preview_sequence(
+                    scene, cam_cfg, preview_width, max_frames, on_progress, cancel_event,
+                ))
+            except BaseException as exc:
+                result.set_exception(exc)
+            finally:
+                done.set()
+
+        threading.Thread(target=render, name="deepspace-preview", daemon=True).start()
+        while not done.wait(0.02):
+            check_cancelled(cancel_event)
+        check_cancelled(cancel_event)
+        return result.result()
+    except CancelledError:
         return [], 0
+
+
+def _render_preview_sequence(
+    scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, preview_width: int, max_frames: int,
+    on_progress: Progress | None, cancel_event: threading.Event | None,
+) -> tuple[list[np.ndarray], float]:
+    check_cancelled(cancel_event)
     path, focus = build_camera_path_for_scene(scene, cam_cfg)
     video_w, video_h = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
     aspect = video_w / video_h
     width = max(1, math.floor(preview_width * min(1.0, aspect)))
     height = max(1, math.ceil(preview_width * min(1.0, 1 / aspect)))
-    count = min(max_frames, max(24, round(cam_cfg.duration_sec * 15)))
+    count = min(max_frames, max(20, round(cam_cfg.duration_sec * 12)))
     indices = np.rint(np.linspace(0, path.num_frames - 1, count)).astype(np.intp)
+    check_cancelled(cancel_event)
     if on_progress:
         on_progress(0, count, "upload")
-    scene = _scene_for_camera(scene, cam_cfg.camera_mode)
-    if cancel_event is not None and cancel_event.is_set():
-        return [], 0
-
+    scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event, preview_edge=preview_width)
+    check_cancelled(cancel_event)
     stars = _camera_stars(scene, cam_cfg.camera_mode)
+    check_cancelled(cancel_event)
     frames = []
+    moving_focus = cam_cfg.camera_mode in ("dual_focus", "multi_focus")
     with preview_renderer(scene, stars, width, height, post_process=cam_cfg.post_process,
-                          camera_mode=cam_cfg.camera_mode) as (renderer, config):
+                          camera_mode=cam_cfg.camera_mode, cancel_event=cancel_event) as (renderer, config):
         for done, index in enumerate(indices, start=1):
-            if cancel_event is not None and cancel_event.is_set():
-                return [], 0
+            check_cancelled(cancel_event)
             pose = path.poses[index]
             frame = renderer.render_frame(pose, config)
-            frames.append(_grade_frame(frame, cam_cfg.post_process, focus, pose, cam_cfg.camera_mode in ("dual_focus", "multi_focus")))
+            check_cancelled(cancel_event)
+            frames.append(_grade_frame(frame, cam_cfg.post_process, focus, pose, moving_focus))
+            check_cancelled(cancel_event)
             if on_progress:
                 on_progress(done, count, "render")
-    if cancel_event is not None and cancel_event.is_set():
-        return [], 0
+    check_cancelled(cancel_event)
     return frames, count / cam_cfg.duration_sec
 
 
@@ -883,10 +985,12 @@ def _hd_render_config(
 
 @contextmanager
 def preview_renderer(scene: PreparedVolumeScene, stars: StarField, width: int, height: int, *, lightweight=True,
-                     native_textures=False, post_process: PostProcessConfig = PostProcessConfig(), camera_mode: str = ""):
+                     native_textures=False, post_process: PostProcessConfig = PostProcessConfig(), camera_mode: str = "",
+                     cancel_event: threading.Event | None = None):
     """Upload once and hold the scene until the consumer releases its preview session."""
+    check_cancelled(cancel_event)
     volume = scene.volume
-    if isinstance(volume, HdNebulaCloud) and lightweight and not volume.config.floating_sky_cut:
+    if isinstance(volume, HdNebulaCloud) and lightweight:
         # Filter the GPU input planes once. At preview resolution this also
         # avoids supersampling and resizing every frame for flux calibration.
         photo_h, photo_w = volume.main_depth.shape
@@ -896,7 +1000,21 @@ def preview_renderer(scene: PreparedVolumeScene, stars: StarField, width: int, h
             size = (max(1, round(photo_w * scale)), max(1, round(photo_h * scale)))
             for name in ("underlay_rgb", "foreground_rgb", "foreground_alpha", "dust_transmittance",
                          "main_depth", "main_thickness", "front_depth", "front_thickness"):
+                check_cancelled(cancel_event)
                 textures[name] = cv2.resize(getattr(volume, name), size, interpolation=cv2.INTER_AREA)
+            if volume.config.floating_sky_cut:
+                for name in ("underlay_rgb", "foreground_rgb", "foreground_alpha", "dust_transmittance"):
+                    plane = textures[name]
+                    border = 1.0 if name == "dust_transmittance" else 0.0
+                    plane[[0, -1]] = border
+                    plane[:, [0, -1]] = border
+                if volume.veil_rgb is not None:
+                    veil_rgb = cv2.resize(volume.veil_rgb, size, interpolation=cv2.INTER_AREA)
+                    veil_alpha = cv2.resize(volume.veil_alpha, size, interpolation=cv2.INTER_AREA)
+                    for plane in (veil_rgb, veil_alpha):
+                        plane[[0, -1]] = 0
+                        plane[:, [0, -1]] = 0
+                    textures["_photometry"] = replace(volume._photometry, veil_rgb=veil_rgb, veil_alpha=veil_alpha)
         quality = replace(
             volume.config, mesh_long_edge=min(volume.config.mesh_long_edge, 112),
             depth_samples=min(volume.config.depth_samples, 8), foreground_samples=min(volume.config.foreground_samples, 4),
@@ -916,8 +1034,11 @@ def preview_renderer(scene: PreparedVolumeScene, stars: StarField, width: int, h
         upload_args = (volume, stars)
         renderer_type = WgpuVolumeRenderer
         render_config = VolumeRenderConfig(width, height, step_count=96) if lightweight else VolumeRenderConfig(width, height)
+    check_cancelled(cancel_event)
     with renderer_type() as renderer:
+        check_cancelled(cancel_event)
         renderer.upload_scene(*upload_args)
+        check_cancelled(cancel_event)
         yield renderer, render_config
 
 
@@ -955,13 +1076,15 @@ def _check_video_output_dir(scene: PreparedVolumeScene, out_dir: Path) -> None:
 
 def export_scene_video(
     scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, on_progress: Progress | None = None,
+    *, cancel_event: threading.Event | None = None,
 ) -> dict[str, object]:
     """Encode H.264 and save key frames and metrics in the selected directory."""
+    check_cancelled(cancel_event)
     out_dir = Path(cam_cfg.out_dir).expanduser().resolve()
     _check_video_output_dir(scene, out_dir)
     size = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
     path, focus = _build_camera_path(scene, cam_cfg, size[0] / size[1])
-    scene = _scene_for_camera(scene, cam_cfg.camera_mode)
+    scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event)
     reference = _crop_reference(scene.reference_preview, scene.aspect, size)
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics = _render_volume_video(
@@ -970,6 +1093,7 @@ def export_scene_video(
         native_photometry=scene._native_photometry, sprites=scene.sprites, on_progress=on_progress,
         post_process=cam_cfg.post_process, focus_xy=focus, dual_focus=cam_cfg.camera_mode in ("dual_focus", "multi_focus"),
         starship=cam_cfg.camera_mode == "starship_voyage", photo_star_count=scene.photo_star_count,
+        cancel_event=cancel_event,
     )
     master = out_dir / f"{scene.sample_name}_flythrough.mp4"
     metrics.update(
@@ -987,6 +1111,7 @@ def export_scene_video(
         metrics["focus_b_xy"] = scene.auto_focus_b_xy if cam_cfg.focus_b_xy is None else cam_cfg.focus_b_xy
     if on_progress and cam_cfg.also_export_1080p and max(size) > 1920:
         on_progress(path.num_frames, path.num_frames, "transcode")
+    check_cancelled(cancel_event)
     _add_share_video(metrics, master, size, cam_cfg.also_export_1080p)
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     if on_progress:
@@ -1071,7 +1196,9 @@ def _render_volume_video(
     dual_focus: bool = False,
     starship: bool = False,
     photo_star_count: int = 0,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, object]:
+    check_cancelled(cancel_event)
     height, width = reference.shape[:2]
     hd = isinstance(volume, HdNebulaCloud)
     if hd:
@@ -1107,6 +1234,7 @@ def _render_volume_video(
         start = time.perf_counter()
         with VideoWriter(video_path, width, height, path.fps) as video:
             for index, pose in enumerate(path.poses):
+                check_cancelled(cancel_event)
                 frame_start = time.perf_counter()
                 frame = renderer.render_frame(pose, config)
                 frame_times.append(time.perf_counter() - frame_start)
@@ -1130,12 +1258,14 @@ def _render_volume_video(
                 last_luma = luma
                 if on_progress:
                     on_progress(index + 1, path.num_frames, "render")
+            check_cancelled(cancel_event)
             if on_progress:
                 on_progress(path.num_frames, path.num_frames, "encode")
         total_render_sec = time.perf_counter() - start
     if not starship:
         key_frames["frame_last.png"] = frame
     for filename, key_frame in key_frames.items():
+        check_cancelled(cancel_event)
         Image.fromarray(key_frame).save(out_dir / filename)
 
     first = first_frame.astype(np.float32)

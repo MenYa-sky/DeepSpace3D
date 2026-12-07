@@ -292,7 +292,7 @@ def test_offscreen_build_stages_and_immediate_cancel(tmp_path, monkeypatch, solv
         assert window.build_button.isEnabled() and window.input_group.isEnabled()
         assert not window.cancel_build_button.isVisible()
         release.set()
-        wait_until(lambda: not window._retiring_builds)
+        wait_until(lambda: not window._retiring_jobs)
         assert window.scene is scene and window.statusBar().currentMessage() == "已取消构建"
         window.build_button.click()
         wait_until(lambda: window._job is None)
@@ -301,7 +301,7 @@ def test_offscreen_build_stages_and_immediate_cancel(tmp_path, monkeypatch, solv
         release.set()
         if window._job:
             window._job.wait()
-        for job in window._retiring_builds:
+        for job in window._retiring_jobs:
             job.wait()
         app.processEvents()
         window.close()

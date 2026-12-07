@@ -140,26 +140,18 @@ def test_offscreen_workbench_picks_both_foci_and_renders(tmp_path, monkeypatch) 
         cfg = window._scene_config()
         window._scene_built(cfg, prepare_volume_scene(cfg))
         window._sync_actions()
-        assert {window.camera_mode.itemData(i) for i in range(window.camera_mode.count())} == set(CAMERA_TEMPLATES)
-        window.camera_mode.setCurrentIndex(window.camera_mode.findData("dual_focus"))
+        window._select_camera_mode("multi_focus")
         app.processEvents()
-        assert window.preview.focus_b_xy == window.scene.auto_focus_b_xy
+        assert window.preview.focus_points == (window.scene.auto_focus_xy, window.scene.auto_focus_b_xy)
         rect = window.preview.image_rect()
 
-        def click(x, y, button):
+        for x, y in ((0.34, 0.61), (0.68, 0.41)):
             pos = QPoint(round(rect.left() + rect.width() * x), round(rect.top() + rect.height() * y))
-            QTest.mouseClick(window.preview, button, pos=pos)
-
-        click(0.34, 0.61, Qt.MouseButton.LeftButton)
-        click(0.68, 0.41, Qt.MouseButton.RightButton)
-        assert window._camera_config().focus_xy == pytest.approx((-0.48, -0.22), abs=0.01)
-        assert window._camera_config().focus_b_xy == pytest.approx((0.54, 0.18), abs=0.01)
-        window.pick_focus_button.click()
-        click(0.66, 0.42, Qt.MouseButton.LeftButton)
-        cfg = window._camera_config()
-        assert cfg.focus_b_xy == pytest.approx((0.48, 0.16), abs=0.01)
-        assert window.preview.focus_xy == cfg.focus_xy
-        assert window.preview.focus_b_xy == cfg.focus_b_xy
+            QTest.mouseClick(window.preview, Qt.MouseButton.LeftButton, pos=pos)
+        a, b = window._camera_config().focus_points
+        assert a == pytest.approx((-0.48, -0.22), abs=0.01)
+        assert b == pytest.approx((0.54, 0.18), abs=0.01)
+        assert window.preview.focus_points == (a, b)
         assert not window.preview.grab().isNull()
 
         window.timeline.setValue(window.timeline.maximum() // 2)
@@ -175,10 +167,9 @@ def test_offscreen_workbench_picks_both_foci_and_renders(tmp_path, monkeypatch) 
         assert window._job is None and window.statusBar().currentMessage().startswith("已预览")
         assert window.preview._pose is not None
         assert not window.preview.grab().isNull()
-        window.reset_focus_button.click()
-        assert window._camera_config().focus_xy is None and window._camera_config().focus_b_xy is None
-        assert window.preview.focus_xy == window.scene.auto_focus_xy
-        assert window.preview.focus_b_xy == window.scene.auto_focus_b_xy
+        window._edit_points("clear")
+        assert window._camera_config().focus_points == ()
+        assert window.preview.focus_points == (window.scene.auto_focus_xy, window.scene.auto_focus_b_xy)
     finally:
         if window._job is not None:
             window._job.wait()

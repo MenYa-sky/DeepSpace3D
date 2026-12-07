@@ -176,10 +176,10 @@ def test_offscreen_workbench_loads_builds_and_picks_focus(tmp_path: Path, monkey
         window.duration.setValue(2)
         window.output_width.setCurrentIndex(2)
         window.engine.setCurrentIndex(window.engine.findData("volume_r5"))
-        window.camera_mode.setCurrentIndex(2)
-        assert (window.orbit.minimum(), window.orbit.maximum(), window.orbit.value()) == (180, 360, 360)
-        window.orbit.setValue(180)
-        window.camera_mode.setCurrentIndex(0)
+        window._select_camera_mode("starship_voyage")
+        assert (window.orbit.minimum(), window.orbit.maximum(), window.orbit.value()) == (15, 60, 35)
+        window.orbit.setValue(50)
+        window._select_camera_mode("elliptical")
         window.engine.setCurrentIndex(window.engine.findData("hd_cloud"))
         cfg = window._camera_config()
         assert (cfg.dolly_fraction, cfg.orbit_deg, cfg.duration_sec, cfg.output_width) == (0.53, 20, 12, 3840)
@@ -198,17 +198,16 @@ def test_offscreen_workbench_loads_builds_and_picks_focus(tmp_path: Path, monkey
         window.depth_samples.setCurrentIndex(0)
         window._output_dir = tmp_path / "gui-export"
 
-        def export_small_video(scene, cfg, on_progress):
+        def export_small_video(scene, cfg, on_progress, *, cancel_event):
             small = replace(cfg, duration_sec=1, fps=8, output_width=96)
-            return export_scene_video(scene, small, on_progress)
+            return export_scene_video(scene, small, on_progress, cancel_event=cancel_event)
 
         monkeypatch.setattr(workbench, "export_scene_video", export_small_video)
         window.export_button.click()
         assert window._job is not None and not window.export_button.isEnabled()
-        assert not window.close()
         wait_for_job(window)
         assert (window._output_dir / "sample_flythrough.mp4").is_file()
-        assert window.progress_bar.value() == 8 and not window.isVisible()
+        assert window.progress_bar.value() == 8 and window.isVisible()
     finally:
         if window._job is not None:
             wait_for_job(window)

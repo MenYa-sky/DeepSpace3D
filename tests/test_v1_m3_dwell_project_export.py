@@ -201,11 +201,9 @@ def test_offscreen_workbench_reloads_layers_edits_and_framing(tmp_path, monkeypa
         workbench.depth_range.setValue(93)
         workbench.cloud_thickness.setValue(27)
         workbench.depth_samples.setCurrentIndex(2)
-        workbench.camera_mode.setCurrentIndex(workbench.camera_mode.findData("dual_focus"))
+        workbench._select_camera_mode("multi_focus")
         workbench._pick_focus(-0.38, 0.16)
-        workbench._pick_focus_b(0.28, -0.21)
-        workbench._start_stroke(0.4, 0.6)
-        workbench._finish_stroke()
+        workbench._pick_focus(0.28, -0.21)
         workbench.aspect_preset.setCurrentIndex(workbench.aspect_preset.findData("9:16"))
         workbench.output_width.setCurrentIndex(2)
         workbench.also_export_1080p.setChecked(True)
@@ -224,9 +222,7 @@ def test_offscreen_workbench_reloads_layers_edits_and_framing(tmp_path, monkeypa
         assert restored._job is None
         assert restored._scene_config() == workbench._scene_config()
         assert restored._camera_config() == workbench._camera_config()
-        assert restored.local_edits == workbench.local_edits == restored.preview.brush_edits
-        assert restored.preview.focus_xy == (-0.38, 0.16)
-        assert restored.preview.focus_b_xy == (0.28, -0.21)
+        assert restored.preview.focus_points == ((-0.38, 0.16), (0.28, -0.21))
         assert restored.duration_value.text() == "14s" and restored.timeline.maximum() == 419
         crop, image = restored.preview.crop_rect(), restored.preview.image_rect()
         assert crop is not None and crop.width() / crop.height() == pytest.approx(9 / 16)
