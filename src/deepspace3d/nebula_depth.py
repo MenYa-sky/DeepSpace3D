@@ -45,6 +45,8 @@ class NebulaDepthConfig:
     chromatic_weight: float = 0.20
     smooth_sigma_frac: float = 0.03
     chromatic_layering: float = 0.28
+    cavity_mode: bool = False
+    cavity_center_xy: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         if self.preset not in ("auto", "emission", "reflection", "dark_dust", "galaxy", "remnant"):
@@ -61,6 +63,9 @@ class NebulaDepthConfig:
             raise ValueError("smooth_sigma_frac must be in [0, 1]")
         if not 0.0 <= self.chromatic_layering <= 1.0:
             raise ValueError("chromatic_layering must be in [0, 1]")
+        center = self.cavity_center_xy
+        if center is not None and (len(center) != 2 or not all(0.0 <= v <= 1.0 for v in center)):
+            raise ValueError("Cavity center must be normalized image coordinates in [0, 1]")
 
 
 @dataclass(frozen=True)
@@ -332,6 +337,20 @@ def estimate_nebula_depth_and_thickness(
                 rgb, config, luma, fine, medium, glow, ridges, dust, backdrop_luma,
                 scale=scale, low=low, span=span, radius=radius, guide_eps=guide_eps,
             )
+    if config.cavity_mode and depth_input is None and preset in ("emission", "reflection"):
+        core = _smooth(luma, max(1.0, 0.035 * short_side))
+        if config.cavity_center_xy is None:
+            cy, cx = np.unravel_index(core.argmax(), core.shape)
+        else:
+            u, v = config.cavity_center_xy
+            cx, cy = u * (w - 1), v * (h - 1)
+        y, x = np.ogrid[:h, :w]
+        r2 = ((x.astype(np.float32) - cx)**2 + (y.astype(np.float32) - cy)**2) / (0.12 * short_side)**2
+        brightness = np.clip((core - low) / span, 0.0, 1.0)
+        bowl = np.exp(-0.5 * r2) * brightness
+        ring = (r2 / 2.0) * np.exp(1.0 - 0.5 * r2) * np.clip(0.65 * glow + 2.0 * ridges, 0.0, 1.0)
+        shift = -0.24 * bowl * (1.0 - dust)**2 + 0.12 * ring + 0.10 * bowl * dust
+        relief += _smooth(shift, max(0.8, 0.006 * short_side))
     # Imported planes are normalized pixel values, on the working image grid.
     if depth_input is not None:
         relief = depth_input - 0.5

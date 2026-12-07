@@ -132,7 +132,9 @@ def test_vertical_gpu_export_is_inscribed_and_all_templates_remain_safe(tmp_path
     )
     for preset in ASPECT_PRESETS:
         width, height = resolve_output_dimensions(scene.aspect, preset, config.output_width)
-        for name in CAMERA_TEMPLATES[:-1]:
+        for name in CAMERA_TEMPLATES:
+            if name in ("turntable", "starship_voyage"):
+                continue
             path, _ = build_camera_path_for_scene(scene, replace(
                 config, camera_mode=name, aspect_preset=preset, duration_sec=4, fps=30,
             ))

@@ -15,7 +15,7 @@ import wgpu
 from PIL import Image
 
 from ..contracts import CameraPose, StarField, default_camera_z, look_at, perspective
-from ..hd_cloud import HdNebulaCloud, _OVERSCAN, _to_optical
+from ..hd_cloud import HdNebulaCloud, _OVERSCAN, _VEIL_OFFSET, _to_optical
 from ..star_separation import StarSpriteAtlas
 from .wgpu_volume_renderer import WgpuVolumeRenderer
 
@@ -35,6 +35,10 @@ struct Scene {
     closeup_sharpen: f32,
     micro_filament: f32,
     zoom_factor: f32,
+    floating_mode: f32,
+    photo_star_count: f32,
+    focal_pixels: f32,
+    veil_offset: f32,
 };
 @group(0) @binding(0) var<uniform> scene: Scene;
 @group(0) @binding(1) var smooth_sampler: sampler;
@@ -44,6 +48,7 @@ struct Scene {
 @group(0) @binding(5) var optical_image: texture_2d<f32>;
 @group(0) @binding(6) var sprite_atlas: texture_2d<f32>;
 @group(0) @binding(7) var stellar_image: texture_2d<f32>;
+@group(0) @binding(8) var veil: texture_2d<f32>;
 
 struct SliceVertex {
     @builtin(position) clip: vec4<f32>,
@@ -67,7 +72,8 @@ fn cloud_slice(@location(0) uv: vec2<f32>, @location(1) slice: vec3<f32>) -> Sli
     let surfaces = textureSampleLevel(geometry, smooth_sampler, uv, 0.0);
     let layer = select(surfaces.xy, surfaces.zw, slice.z > 0.0);
     let home = all(scene.eye == vec3<f32>(0.0, 0.0, scene.home_z));
-    let world = displaced(uv, select(layer.x + slice.x * layer.y, 0.0, home));
+    let offset = select(0.0, scene.veil_offset, slice.z > 1.0);
+    let world = displaced(uv, select(layer.x + slice.x * layer.y + offset, 0.0, home));
     return SliceVertex(scene.view_proj * vec4<f32>(world, 1.0), uv, world, slice.y);
 }
 
@@ -166,7 +172,19 @@ struct Billboard {
     fade: f32,
 };
 
-fn billboard(center: vec3<f32>, radius: f32, corner: vec2<f32>) -> Billboard {
+fn photo_emergence(origin: vec2<f32>, brightness: f32) -> f32 {
+    if (scene.floating_mode == 0.0 || origin.x >= scene.photo_star_count) {
+        return 1.0;
+    }
+    let distance_ratio = length(scene.eye) / scene.home_z;
+    let far = smoothstep(1.35, 2.65, distance_ratio);
+    let inverse_square = 1.0 / max(1.0, distance_ratio * distance_ratio);
+    let landmark = smoothstep(0.68, 1.32, brightness);
+    let visibility = mix(inverse_square * inverse_square, 1.0, max(landmark, 0.58 * origin.y));
+    return mix(1.0, visibility, far);
+}
+
+fn billboard(center: vec3<f32>, radius: f32, corner: vec2<f32>, extra: bool) -> Billboard {
     let depth = (scene.view_proj * vec4<f32>(center, 1.0)).w;
     if (depth <= scene.near_plane) {
         return Billboard(vec4<f32>(2.0, 2.0, 0.0, 1.0), center, 0.0);
@@ -176,8 +194,15 @@ fn billboard(center: vec3<f32>, radius: f32, corner: vec2<f32>) -> Billboard {
     let home_depth = max(0.05, scene.home_z - center.z);
     let ratio = min(1.0, depth / (home_depth * scene.relative_focal_length));
     let damped = min(pow(ratio, 0.80), 1.18 * ratio);
-    let size = radius * damped * min(1.0, depth / fade_distance);
-    let fade = smoothstep(scene.near_plane, fade_distance, depth);
+    var size = radius * damped * min(1.0, depth / fade_distance);
+    var fade = smoothstep(scene.near_plane, fade_distance, depth);
+    if (extra) {
+        let half_pixels = radius * scene.focal_pixels / depth;
+        let filtered = clamp(half_pixels, 1.85, 5.5);
+        size = filtered * depth / scene.focal_pixels;
+        fade *= min(1.0, pow(half_pixels / filtered, 2.0));
+        fade *= smoothstep(scene.near_plane, 0.85, depth);
+    }
     let right = normalize(vec3<f32>(scene.view_proj[0].x, scene.view_proj[1].x, scene.view_proj[2].x));
     let up = normalize(vec3<f32>(scene.view_proj[0].y, scene.view_proj[1].y, scene.view_proj[2].y));
     let world = center + size * (corner.x * right + corner.y * up);
@@ -189,6 +214,9 @@ fn body_optical_depth(body: vec3<f32>) -> f32 {
 }
 
 fn stellar_transmission(world: vec3<f32>, uv: vec2<f32>) -> f32 {
+    if (scene.floating_mode > 0.0 && (!inside(uv) || world.z >= scene.eye.z)) {
+        return 1.0;
+    }
     let initial = textureSampleLevel(geometry, smooth_sampler, uv, 0.0);
     // Refine the two intersections along the current pixel's ray. At home both
     // reduce to the original star coordinates, even at a displacement edge.
@@ -202,10 +230,19 @@ fn stellar_transmission(world: vec3<f32>, uv: vec2<f32>) -> f32 {
     let body = textureSampleLevel(underlay, smooth_sampler, body_uv, 0.0).rgb;
     let dust_fraction = select(0.0, layer_fraction(world.z, scene.eye.z, dust_layer), inside(dust_uv));
     let body_fraction = select(0.0, layer_fraction(world.z, scene.eye.z, body_layer), inside(body_uv));
-    return exp(-dust * dust_fraction - body_optical_depth(body) * body_fraction);
+    var veil_depth = 0.0;
+    if (scene.veil_offset > 0.0) {
+        let layer = dust_layer + vec2<f32>(scene.veil_offset, 0.0);
+        let veil_uv = ray_uv(world, layer.x);
+        if (inside(veil_uv)) {
+            veil_depth = textureSampleLevel(veil, smooth_sampler, veil_uv, 0.0).a
+                         * layer_fraction(world.z, scene.eye.z, layer);
+        }
+    }
+    return exp(-dust * dust_fraction - body_optical_depth(body) * body_fraction - veil_depth);
 }
 
-fn stellar_light(residual: vec3<f32>, uv: vec2<f32>, z: f32, attenuation: f32) -> vec4<f32> {
+fn stellar_light(residual: vec3<f32>, uv: vec2<f32>, z: f32, attenuation: f32, photo: bool) -> vec4<f32> {
     // Sum measured photographic residuals in the same space as the atlas
     // partition. Converting each overlapping star to optical depth first
     // would consume its neighbors' headroom.
@@ -213,12 +250,24 @@ fn stellar_light(residual: vec3<f32>, uv: vec2<f32>, z: f32, attenuation: f32) -
     let front = textureSampleLevel(foreground, smooth_sampler, uv, 0.0);
     let base = mix(front.rgb, back, exp(-front.a));
     var transmission = attenuation;
-    if (scene.calibrate_sprite_flux > 0.0 && inside(uv)) {
+    if (scene.calibrate_sprite_flux > 0.0 && inside(uv) && (scene.floating_mode == 0.0 || photo)) {
         let layers = textureSampleLevel(geometry, smooth_sampler, uv, 0.0);
         let dust = textureSampleLevel(underlay, smooth_sampler, uv, 0.0).a;
         let tau = dust * layer_fraction(z, scene.home_z, layers.zw)
                 + body_optical_depth(back) * layer_fraction(z, scene.home_z, layers.xy);
         transmission *= exp(tau);
+    }
+    if (scene.floating_mode > 0.0) {
+        var light = residual;
+        if (photo && inside(uv)) {
+            light *= exp(base);
+            let peak = max(light.r, max(light.g, light.b));
+            let excess = max(0.0, peak - 0.64);
+            let knee = peak - excess + excess / (1.0 + excess / 0.29);
+            let close = 1.0 - smoothstep(1.0, 1.6, length(scene.eye) / scene.home_z);
+            light *= mix(1.0, knee / max(peak, 1e-7), close);
+        }
+        return vec4<f32>(min(light, vec3<f32>(1.0)) * transmission, 0.0);
     }
     return vec4<f32>(min(residual * exp(base), vec3<f32>(1.0)) * transmission, 0.0);
 }
@@ -231,6 +280,7 @@ struct StarVertex {
     @location(3) source_uv: vec2<f32>,
     @location(4) @interpolate(flat) source_z: f32,
     @location(5) @interpolate(flat) fade: f32,
+    @location(6) @interpolate(flat) photo: f32,
 };
 
 @vertex
@@ -239,22 +289,25 @@ fn star_quad(
     @location(0) center: vec3<f32>,
     @location(1) peak: vec3<f32>,
     @location(2) radius: f32,
+    @location(3) origin: vec2<f32>,
 ) -> StarVertex {
     let corner = quad_corner(index);
-    let quad = billboard(center, radius, corner);
+    let photo = origin.x < scene.photo_star_count;
+    let quad = billboard(center, radius, corner, scene.floating_mode > 0.0 && !photo);
     let source = home_uv(center + vec3<f32>(radius * corner, 0.0));
-    return StarVertex(quad.clip, corner, quad.world, peak, source, center.z, quad.fade);
+    let fade = quad.fade * photo_emergence(origin, max(peak.r, max(peak.g, peak.b)));
+    return StarVertex(quad.clip, corner, quad.world, peak, source, center.z, fade, select(0.0, 1.0, photo));
 }
 
 @fragment
 fn shade_star(star: StarVertex) -> @location(0) vec4<f32> {
     let r2 = dot(star.corner, star.corner);
-    if (r2 > 1.0 || star.world.z >= scene.eye.z) {
+    if (r2 > 1.0 || (scene.floating_mode == 0.0 && star.world.z >= scene.eye.z)) {
         discard;
     }
     let uv = home_uv(star.world);
     return stellar_light(star.peak * exp(-8.0 * r2), star.source_uv, star.source_z,
-                              star.fade * stellar_transmission(star.world, uv));
+                              star.fade * stellar_transmission(star.world, uv), star.photo > 0.0);
 }
 
 struct SpriteVertex {
@@ -264,6 +317,7 @@ struct SpriteVertex {
     @location(2) source_uv: vec2<f32>,
     @location(3) @interpolate(flat) source_z: f32,
     @location(4) @interpolate(flat) fade: f32,
+    @location(5) @interpolate(flat) photo: f32,
 };
 
 @vertex
@@ -272,23 +326,26 @@ fn sprite_quad(
     @location(0) center: vec3<f32>,
     @location(1) radius: f32,
     @location(2) rect: vec4<f32>,
+    @location(3) origin: vec3<f32>,
 ) -> SpriteVertex {
     let corner = quad_corner(index);
-    let quad = billboard(center, radius, corner);
+    let quad = billboard(center, radius, corner, false);
     let uv = mix(rect.xy, rect.zw, 0.5 + 0.5 * corner * vec2<f32>(1.0, -1.0));
     let source = home_uv(center + vec3<f32>(radius * corner, 0.0));
-    return SpriteVertex(quad.clip, uv, quad.world, source, center.z, quad.fade);
+    let fade = quad.fade * photo_emergence(origin.xy, origin.z);
+    return SpriteVertex(quad.clip, uv, quad.world, source, center.z, fade,
+                        select(0.0, 1.0, origin.x < scene.photo_star_count));
 }
 
 @fragment
 fn shade_sprite(star: SpriteVertex) -> @location(0) vec4<f32> {
-    if (star.world.z >= scene.eye.z) {
+    if (scene.floating_mode == 0.0 && star.world.z >= scene.eye.z) {
         discard;
     }
     let pixels = textureSampleLevel(sprite_atlas, smooth_sampler, star.atlas_uv, 0.0).rgb;
     let uv = home_uv(star.world);
     return stellar_light(pixels, star.source_uv, star.source_z,
-                              star.fade * stellar_transmission(star.world, uv));
+                              star.fade * stellar_transmission(star.world, uv), star.photo > 0.0);
 }
 
 struct Fullscreen {
@@ -316,7 +373,9 @@ fn neighbor_luma(pixel: vec2<i32>, center: f32) -> f32 {
 fn resolve(pixel: Fullscreen) -> @location(0) vec4<f32> {
     let sample = textureLoad(optical_image, vec2<i32>(pixel.clip.xy), 0);
     var light = sample.rgb / max(0.035, sample.a);
-    if (sample.a < 0.035) {
+    if (scene.floating_mode > 0.0) {
+        light = sample.rgb / max(1.0, sample.a);
+    } else if (sample.a < 0.035) {
         // Extend the photo at the rare viewport ray outside the overscan.
         let projected = scene.inverse_view_proj * vec4<f32>(pixel.ndc, 0.5, 1.0);
         let uv = ray_uv(projected.xyz / projected.w, 0.0);
@@ -342,7 +401,7 @@ fn resolve(pixel: Fullscreen) -> @location(0) vec4<f32> {
 }
 """
 
-_UNIFORM_SIZE = 192
+_UNIFORM_SIZE = 208
 _FLOAT_VERTEX_FORMATS = {"float32": 4, "float32x2": 8, "float32x3": 12, "float32x4": 16}
 
 
@@ -356,6 +415,8 @@ class HdCloudRenderConfig:
     supersample: bool = True
     closeup_sharpen: float = 0.0
     micro_filament: float = 0.0
+    floating_mode: bool = False
+    photo_star_count: int = 0
 
     def __post_init__(self) -> None:
         if any(not isinstance(value, Integral) or value <= 0 for value in (self.width, self.height)):
@@ -367,6 +428,8 @@ class HdCloudRenderConfig:
         for name in ("closeup_sharpen", "micro_filament"):
             if not 0.0 <= getattr(self, name) <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1]")
+        if not isinstance(self.photo_star_count, Integral) or self.photo_star_count < 0:
+            raise ValueError("Photo star count must be a nonnegative integer")
 
 
 def _vertex_layout(formats: tuple[str, ...], first_location: int, step_mode: str) -> dict:
@@ -458,8 +521,8 @@ class WgpuHdCloudRenderer:
         add = {"src_factor": "one", "dst_factor": "one", "operation": "add"}
         over = {**add, "dst_factor": "one-minus-src-alpha"}
         mesh = [_vertex_layout(("float32x2",), 0, "vertex"), _vertex_layout(("float32x3",), 1, "instance")]
-        stars = [_vertex_layout(("float32x3", "float32x3", "float32"), 0, "instance")]
-        sprites = [_vertex_layout(("float32x3", "float32", "float32x4"), 0, "instance")]
+        stars = [_vertex_layout(("float32x3", "float32x3", "float32", "float32x2"), 0, "instance")]
+        sprites = [_vertex_layout(("float32x3", "float32", "float32x4", "float32x3"), 0, "instance")]
 
         def pipeline(vertex, fragment, target, buffers=(), primitive=None, blend=None):
             return self._device.create_render_pipeline(
@@ -483,7 +546,8 @@ class WgpuHdCloudRenderer:
         self._resolve_pipeline = pipeline("fullscreen", "resolve", wgpu.TextureFormat.rgba8unorm)
 
     def _bind(self, pipeline, **textures):
-        bindings = {"geometry": 2, "underlay": 3, "foreground": 4, "optical_image": 5, "sprite_atlas": 6, "stellar_image": 7}
+        bindings = {"geometry": 2, "underlay": 3, "foreground": 4, "optical_image": 5,
+                    "sprite_atlas": 6, "stellar_image": 7, "veil": 8}
         return self._device.create_bind_group(
             layout=pipeline.get_bind_group_layout(0),
             entries=[
@@ -519,6 +583,7 @@ class WgpuHdCloudRenderer:
         for plane in (*geometry_planes, cloud.foreground_alpha, cloud.dust_transmittance):
             if plane.shape != shape[:2] or not np.isfinite(plane).all():
                 raise ValueError("Cloud maps must be finite and match the color texture")
+        has_veil = cloud.veil_rgb is not None
         if stars is not None:
             stars.validate()
         sprite_count = 0 if sprites is None else len(sprites.star_indices)
@@ -552,11 +617,19 @@ class WgpuHdCloudRenderer:
             packed[..., :3] = _to_optical(cloud.foreground_rgb)
             packed[..., 3] = _to_optical(cloud.foreground_alpha)
             foreground = self._upload_texture(resources, packed)
+            veil = foreground
+            veil_group = None
+            if has_veil:
+                packed[..., :3] = _to_optical(cloud.veil_rgb)
+                packed[..., 3] = _to_optical(cloud.veil_alpha)
+                veil = self._upload_texture(resources, packed)
             for channel, plane in enumerate(geometry_planes):
                 packed[..., channel] = plane
             geometry = self._upload_texture(resources, packed)
             main_group = self._bind(self._main_pipeline, geometry=geometry, underlay=underlay)
             front_group = self._bind(self._front_pipeline, geometry=geometry, foreground=foreground)
+            if has_veil:
+                veil_group = self._bind(self._front_pipeline, geometry=geometry, foreground=veil)
             vertices, indices, main_faces, front_faces = _mesh(cloud)
             vertex_buffer = buffer(vertices, wgpu.BufferUsage.VERTEX)
             index_buffer = buffer(indices, wgpu.BufferUsage.INDEX)
@@ -564,12 +637,15 @@ class WgpuHdCloudRenderer:
             # Accumulate faint halo contributions before the core in FP16.
             samples = np.concatenate((main[np.argsort(main[:, 1], kind="stable")],
                                       _slices(cloud.config.foreground_samples, True),
-                                      np.array([[0, 1, 0], [0, 1, 1]], dtype=np.float32)))
+                                      np.array([[0, 1, 0], [0, 1, 1], [0, 1, 2]], dtype=np.float32)))
             slice_buffer = buffer(samples, wgpu.BufferUsage.VERTEX)
             star_buffer = star_group = None
             star_count = 0
             if stars is not None and stars.count:
-                star_data = np.column_stack((stars.positions, stars.colors * stars.intensities[:, None], stars.radii))
+                star_data = np.column_stack((
+                    stars.positions, stars.colors * stars.intensities[:, None], stars.radii,
+                    np.arange(stars.count, dtype=np.float32), (stars.source_codes != 0).astype(np.float32),
+                ))
                 if sprite_count:
                     keep = np.ones(stars.count, dtype=bool)
                     keep[sprites.star_indices] = False
@@ -578,16 +654,21 @@ class WgpuHdCloudRenderer:
                 if star_count:
                     star_buffer = buffer(star_data, wgpu.BufferUsage.VERTEX)
                     star_group = self._bind(
-                        self._star_pipeline, geometry=geometry, underlay=underlay, foreground=foreground,
+                        self._star_pipeline, geometry=geometry, underlay=underlay, foreground=foreground, veil=veil,
                     )
             sprite_buffer = sprite_group = None
             if sprite_count:
-                sprite_data = np.column_stack((sprites.positions, sprites.half_sizes, sprites.uv_rects))
+                known = np.zeros(sprite_count, dtype=np.float32)
+                peak = np.ones(sprite_count, dtype=np.float32)
+                if stars is not None:
+                    known = (stars.source_codes[ids] != 0).astype(np.float32)
+                    peak = stars.colors[ids].max(axis=1) * stars.intensities[ids]
+                sprite_data = np.column_stack((sprites.positions, sprites.half_sizes, sprites.uv_rects, ids, known, peak))
                 sprite_buffer = buffer(sprite_data.astype(np.float32, copy=False), wgpu.BufferUsage.VERTEX)
                 atlas = np.zeros((*rgb.shape[:2], 4), dtype=np.float16)
                 atlas[..., :3] = rgb
                 sprite_group = self._bind(
-                    self._sprite_pipeline, geometry=geometry, underlay=underlay, foreground=foreground,
+                    self._sprite_pipeline, geometry=geometry, underlay=underlay, foreground=foreground, veil=veil,
                     sprite_atlas=self._upload_texture(resources, atlas),
                 )
             resolve_group = None
@@ -604,6 +685,8 @@ class WgpuHdCloudRenderer:
         self._scene_resources = resources
         self._underlay = underlay
         self._main_group, self._front_group, self._star_group = main_group, front_group, star_group
+        self._veil_group = veil_group
+        self._veil_offset = _VEIL_OFFSET * cloud.config.cloud_thickness if has_veil else 0.0
         self._resolve_group = resolve_group
         self._mesh_buffers = vertex_buffer, index_buffer, slice_buffer
         self._layer_faces = (main_faces, front_faces)
@@ -662,10 +745,11 @@ class WgpuHdCloudRenderer:
         queue.write_buffer(
             self._uniform, 0, transform.T.tobytes() + np.linalg.inv(transform).T.tobytes() +
             struct.pack(
-                "<13f12x", *pose.eye, self._home_z, self._aspect, config.grazing_softness, config.exposure, pose.near,
+                "<17f12x", *pose.eye, self._home_z, self._aspect, config.grazing_softness, config.exposure, pose.near,
                 config.calibrate_sprite_flux,
                 proj[1, 1] * min(1.0, self._aspect * height / width) / self._home_z,
                 config.closeup_sharpen, config.micro_filament, self._home_z / max(pose.near, abs(pose.eye[2])),
+                config.floating_mode, config.photo_star_count, 0.5 * proj[1, 1] * config.height, self._veil_offset,
             ),
         )
         encoder = self._device.create_command_encoder()
@@ -680,6 +764,7 @@ class WgpuHdCloudRenderer:
         main_faces, front_faces = self._layer_faces
         main_samples, front_samples = self._layer_samples
         first_main, first_front = 0, main_samples
+        veil_instance = main_samples + front_samples + 2
         if tuple(pose.eye) == (0.0, 0.0, self._home_z):
             # Every depth on a photographic ray samples the same texel.
             # Integrate its unit optical weight once, without FP16 blend drift.
@@ -693,6 +778,10 @@ class WgpuHdCloudRenderer:
             clouds.set_pipeline(self._front_pipeline)
             clouds.set_bind_group(0, self._front_group)
             clouds.draw_indexed(front_faces, front_samples, first_index=main_faces, first_instance=first_front)
+        if self._veil_group is not None:
+            clouds.set_pipeline(self._front_pipeline)
+            clouds.set_bind_group(0, self._veil_group)
+            clouds.draw_indexed(main_faces, 1, first_instance=veil_instance)
         clouds.end()
         stellar = WgpuVolumeRenderer._begin_pass(encoder, self._stellar_view, "clear")
         if self._star_count:

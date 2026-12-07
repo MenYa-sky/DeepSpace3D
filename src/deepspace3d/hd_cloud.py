@@ -18,6 +18,7 @@ from .volumetric_nebula import _pull_glow, _smoothstep
 _OVERSCAN = 0.085  # Fraction of the half image extent added to each edge.
 _WHITE_LIMIT = 1.0 - 2.0**-16
 _OPTICAL_LIMIT = -math.log1p(-_WHITE_LIMIT)
+_VEIL_OFFSET = 0.22
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,8 @@ class HdCloudConfig:
     mesh_long_edge: int = 280
     fov_y_deg: float = 45.0
     seed: int = 42
+    floating_sky_cut: bool = False
+    veil_strength: float = 0.0
 
     def __post_init__(self) -> None:
         if any(not math.isfinite(value) or value < 0 for value in (self.depth_range, self.cloud_thickness)):
@@ -38,6 +41,8 @@ class HdCloudConfig:
                 raise ValueError("Slice counts must be positive and the mesh needs at least two vertices per edge")
         if not 0.0 < self.fov_y_deg < 180.0:
             raise ValueError("fov_y_deg must be in (0, 180)")
+        if not 0.0 <= self.veil_strength <= 1.0:
+            raise ValueError("veil_strength must be in [0, 1]")
 
 
 @dataclass(frozen=True)
@@ -48,6 +53,8 @@ class _CloudPhotometry:
     depth_blend: np.ndarray
     front_mask: np.ndarray
     transmittance: np.ndarray
+    veil_rgb: np.ndarray | None = None
+    veil_alpha: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +87,14 @@ class HdNebulaCloud:
     def depth_map(self) -> np.ndarray:
         """Image-sized float32 depth after smoothing and slope limiting."""
         return self.main_depth
+
+    @property
+    def veil_rgb(self) -> np.ndarray | None:
+        return self._photometry.veil_rgb
+
+    @property
+    def veil_alpha(self) -> np.ndarray | None:
+        return self._photometry.veil_alpha
 
 
 def _to_optical(rgb: np.ndarray) -> np.ndarray:
@@ -138,6 +153,50 @@ def _build_photometry(rgb: np.ndarray, dust_mask: np.ndarray, short: int, bevel:
     )
 
 
+def _floating_signal(rgb: np.ndarray, short: int) -> tuple[np.ndarray, np.ndarray]:
+    border = np.concatenate((rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]))
+    sky_rgb = np.quantile(border, 0.20, axis=0).astype(np.float32)
+    signal = np.maximum(rgb - sky_rgb, 0.0)
+    luma = cv2.cvtColor(signal, cv2.COLOR_RGB2GRAY)
+    broad = _smooth(luma, max(0.6, 0.018 * short))
+    support = _smoothstep((np.maximum(broad, luma) - 0.008) / 0.048)
+    for axis, size in enumerate(luma.shape):
+        pixels = np.arange(size, dtype=np.float32)
+        feather = _smoothstep(np.minimum(pixels, pixels[::-1]) / (0.14 * short))
+        support *= feather[:, None] if axis == 0 else feather
+    return signal, support
+
+
+def _floating_photometry(
+    signal: np.ndarray, support: np.ndarray, dust: np.ndarray, short: int, bevel: float, strength: float,
+) -> _CloudPhotometry:
+    photo = _build_photometry(signal, dust, short, bevel)
+    target = signal * support[..., None]
+    underlay = photo.underlay * support[..., None]
+    matte = photo.alpha * support
+    veil_rgb = veil_alpha = None
+    if strength > 0.0:
+        diffuse = cv2.merge([_smooth(channel, max(0.6, 0.035 * short)) for channel in cv2.split(signal)])
+        diffuse *= support[..., None]
+        luma = cv2.cvtColor(target, cv2.COLOR_RGB2GRAY)
+        glow = cv2.cvtColor(diffuse, cv2.COLOR_RGB2GRAY)
+        outer = _smoothstep((glow - 0.008) / 0.10) * (1.0 - _smoothstep((luma - 0.28) / 0.48))
+        veil_alpha = (0.10 + 0.14 * outer) * outer * strength * support
+        optical = _to_optical(target)
+        # Move diffuse light forward while solving the rear optical composite
+        # through the veil's transmission. The home ray retains its target RGB.
+        emission = np.minimum(veil_alpha[..., None] * _to_optical(diffuse), 0.18 * strength * optical)
+        veil_rgb = -np.expm1(-emission / np.maximum(veil_alpha[..., None], 1e-7))
+        target = -np.expm1(-(optical - emission) / (1.0 - veil_alpha[..., None]))
+        back = (_to_optical(underlay) - emission) / (1.0 - veil_alpha[..., None])
+        underlay = -np.expm1(-np.clip(back, 0.0, _OPTICAL_LIMIT))
+    foreground, alpha = _split_optical(target, underlay, matte)
+    return _CloudPhotometry(
+        underlay, foreground, alpha, photo.depth_blend, photo.front_mask,
+        1.0 - support * (1.0 - photo.transmittance), veil_rgb, veil_alpha,
+    )
+
+
 def build_hd_nebula_cloud(
     starless: np.ndarray, *, star_xy: np.ndarray | None = None,
     depth_config: NebulaDepthConfig | None = None, config: HdCloudConfig | None = None,
@@ -157,7 +216,13 @@ def build_hd_nebula_cloud(
     short = min(h, w)
     bevel = max(0.85, 0.006 * short)
     # Depth and thickness edits leave the dust estimate and optical layers unchanged.
-    photo = _photometry or _build_photometry(rgb, maps.dust_mask, short, bevel)
+    photo = _photometry
+    if photo is None:
+        if config.floating_sky_cut:
+            signal, support = _floating_signal(rgb, short)
+            photo = _floating_photometry(signal, support, maps.dust_mask, short, bevel, config.veil_strength)
+        else:
+            photo = _build_photometry(rgb, maps.dust_mask, short, bevel)
 
     # Round geometry over a few pixels to keep photographic boundaries crisp
     # while limiting the slope that the displaced mesh must cover.
@@ -181,6 +246,8 @@ def build_hd_nebula_cloud(
     home_z = default_camera_z(config.fov_y_deg)
     z_min = float(np.min(main_far))
     z_max = float(np.max(front_near))
+    if photo.veil_rgb is not None:
+        z_max += _VEIL_OFFSET * config.cloud_thickness
     if z_max >= home_z:
         raise ValueError("Cloud layers must fit in front of the home camera")
     extent = (1.0 + _OVERSCAN) * (1.0 - z_min / home_z)

@@ -37,7 +37,7 @@ def test_cinematic_templates_close_exactly_and_keep_all_four_corners(ray_aligned
         name: build_camera_template(
             name, focus_b_xy=b, photo_aspect=aspect if ray_aligned and name != "elliptical" else None, **opts,
         )
-        for name in CAMERA_TEMPLATES[:-1]
+        for name in CAMERA_TEMPLATES if name not in ("turntable", "starship_voyage")
     }
     home = CameraPose((0.0, 0.0, camera_z), (0.0, 0.0, 0.0))
     for path in paths.values():

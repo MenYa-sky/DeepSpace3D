@@ -16,6 +16,7 @@ from .pipeline import CameraExportConfig, VolumeSceneConfig, export_scene_video,
 from .stereo_export import StereoExportConfig, export_anaglyph, export_stereo_sbs, export_wiggle_gif
 from .video_export import ASPECT_PRESETS
 from .web_export import WebExportConfig, export_web_bundle
+from .volume_grid import VOLUME_MODES
 
 
 def _parse_focus(value: str) -> tuple[float, float] | None:
@@ -38,7 +39,7 @@ def _add_scene_arguments(render: argparse.ArgumentParser) -> None:
     render.add_argument("--depth-range", type=float, default=0.85)
     render.add_argument("--cloud-thickness", type=float, default=0.24)
     render.add_argument("--depth-samples", type=int, default=16)
-    render.add_argument("--volume-mode", choices=("auto", "field", "pillar", "shell"), default="auto")
+    render.add_argument("--volume-mode", choices=VOLUME_MODES, default="auto")
     render.add_argument("--grid-long-edge", type=int, default=384)
     render.add_argument("--depth-slices", type=int, default=96)
     render.add_argument("--gaia", "--use-gaia", action=argparse.BooleanOptionalAction, default=True,
@@ -79,9 +80,12 @@ def main(argv: list[str] | None = None) -> int:
     web = sub.add_parser("export-web", help="Export an offline WebGL2 viewer to <out-dir>/<sample>_web/")
     for command in (render, web):
         _add_scene_arguments(command)
-        command.add_argument("--camera", choices=(*CAMERA_TEMPLATES, "cinematic", "interstellar"), default="elliptical")
+        templates = CAMERA_TEMPLATES if command is render else tuple(
+            mode for mode in CAMERA_TEMPLATES if mode != "starship_voyage"
+        )
+        command.add_argument("--camera", choices=(*templates, "cinematic", "interstellar"), default="elliptical")
         command.add_argument("--dolly", type=float, default=0.46)
-        command.add_argument("--orbit-deg", type=float, help="Default 14°, or 360° for turntable")
+        command.add_argument("--orbit-deg", type=float, help="Default 14°, 360° for turntable, 90° for starship_voyage")
         command.add_argument("--focus-b", type=_parse_focus, metavar="auto|x,y",
                              help="Secondary focus for dual_focus in the same nominal-plane coordinates")
         command.add_argument("--duration", type=float, default=10.0)
@@ -145,8 +149,8 @@ def main(argv: list[str] | None = None) -> int:
             print(path)
             return 0
         orbit = args.orbit_deg
-        if orbit is None:
-            orbit = 360.0 if args.camera == "turntable" else 14.0
+        if orbit is None and args.camera == "turntable":
+            orbit = 360.0
         cam_cfg = CameraExportConfig(
             args.camera, args.dolly, orbit, args.focus, args.duration, args.fps, args.width, args.out_dir,
             focus_b_xy=args.focus_b, aspect_preset=args.aspect, also_export_1080p=getattr(args, "also_1080p", False),

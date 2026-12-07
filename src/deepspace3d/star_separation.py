@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from numbers import Integral
 import os
@@ -20,7 +20,7 @@ from scipy.spatial import cKDTree
 from .astro_catalog import (
     ESTIMATED_DEPTH_CONFIDENCE,
     ESTIMATED_DEPTH_SOURCE,
-    GaiaSource,
+    GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaSource, bailer_jones_distance_pc,
     assign_star_depths,
     match_stars_to_gaia,
 )
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 _DOG_SCALES = ((0.65, 2.0, 6.8), (1.4, 5.0, 8.5), (2.5, 8.0, 6.8))
 _LUMA_WEIGHTS = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+_VOYAGE_LAUNCH_Z = 7.2  # Match the default starship approach distance in camera_paths.
 
 
 @dataclass(frozen=True)
@@ -609,6 +610,283 @@ def augment_surrounding_starfield(
         )),
         seed=stars.seed,
     )
+
+
+def _project_voyage_catalog(sources, center, fov, sky_to_image, aspect, corridor_z_max, donors, *,
+                            optical=False, launch_z=_VOYAGE_LAUNCH_Z):
+    """Embed gnomonic catalog rays around the photo footprint in the approach camera."""
+    ra0, dec0 = np.radians(center)
+    ra, dec = np.radians([(s.ra_deg, s.dec_deg) for s in sources]).T
+    delta = ra - ra0
+    cos_dist = np.sin(dec0)*np.sin(dec) + np.cos(dec0)*np.cos(dec)*np.cos(delta)
+    east = np.cos(dec)*np.sin(delta)
+    north = np.cos(dec0)*np.sin(dec) - np.sin(dec0)*np.cos(dec)*np.cos(delta)
+    offsets = np.column_stack((east, north)) / np.maximum(1e-9, cos_dist[:, None])
+    # The normalized inverse WCS matrix includes image rotation and handedness.
+    offsets = offsets @ np.asarray(sky_to_image).T
+    photo_xy = offsets / np.tan(np.radians(fov) / 2)
+    keep = (cos_dist > 0) & np.any(np.abs(photo_xy) > 1.0, axis=1)
+    selected = [s for s, valid in zip(sources, keep) if valid]
+    if not selected:
+        return None
+    xy = photo_xy[keep] * (aspect, 1)
+    if optical:
+        magnitude = np.array([s.g_mag if s.g_mag is not None and math.isfinite(s.g_mag) else 16.0 for s in selected])
+        order = np.argsort(magnitude, kind="stable")[:1600]
+        order = order[:min(len(order), max(500, np.count_nonzero(magnitude <= 12.5)))]
+        selected = [selected[i] for i in order]
+        xy = xy[order]
+    pc = np.array([bailer_jones_distance_pc(s.parallax_mas, s.parallax_error_mas)
+                   if s.parallax_mas is not None and s.parallax_error_mas and s.parallax_error_mas > 0
+                   else 12000.0 for s in selected])
+    # A ray through its nominal-plane photo coordinate sets both the azimuth
+    # and angular separation. Intersect far rays with the outer scene sphere.
+    radius = 6 + 12 * np.clip(np.log(pc / 350) / np.log(12000 / 350), 0, 1)
+    slopes = xy / launch_z
+    a = 1 + np.sum(slopes**2, axis=1)
+    # Choose the enclosing sphere for rays missing a sphere smaller than the launch radius.
+    radius = np.maximum(radius, launch_z + 0.01)
+    distance = (launch_z + np.sqrt(launch_z**2 + a*(radius**2-launch_z**2))) / a
+    near = pc < 350
+    corridor_floor = 1.0 if optical else 0.8
+    corridor_z = corridor_floor + (min(corridor_z_max, launch_z - 0.06) - corridor_floor) * np.clip(
+        np.log(350 / pc) / np.log(350 / 5), 0, 1,
+    )
+    distance[near] = launch_z - corridor_z[near]
+    positions = np.column_stack((slopes * distance[:, None], launch_z - distance))
+    mag = np.array([13.5 if s.g_mag is None else s.g_mag for s in selected])
+    # Quantile-match the catalog luminosity function to the measured PSFs.
+    order = np.argsort(mag, kind="stable")
+    rank = np.empty(len(mag))
+    rank[order] = (np.arange(len(mag))[::-1] + 0.5) / len(mag)
+    if donors.count:
+        ids = np.argsort(donors.intensities)[np.minimum((rank * donors.count).astype(int), donors.count - 1)]
+        colors = donors.colors[ids].copy()
+        angular = donors.radii[ids] / np.maximum(0.05, launch_z - donors.positions[ids, 2])
+        flux = donors.intensities[ids]
+    else:
+        colors = np.ones((len(mag), 3))
+        angular = 0.002 + 0.003 * rank
+        flux = 0.25 + rank
+    for i, s in enumerate(selected):
+        if s.bp_rp is not None:
+            colors[i] = [np.interp(s.bp_rp, [-0.4, 0.8, 3], ch)
+                         for ch in ([0.62, 1, 1], [0.77, 0.97, 0.6], [1, 0.92, 0.34])]
+    if optical:
+        # Astronomical magnitude is logarithmic in flux. Use a soft display
+        # shoulder for the bright end, keeping relative order and color.
+        relative_flux = 10**np.clip(-0.4 * (mag - 9.2), -6.0, 6.0)
+        intensity = 0.13 + 1.05 * relative_flux / (1.0 + relative_flux)
+        angular = 0.0034 + 0.0013 * np.sqrt(intensity)
+    else:
+        intensity = np.clip(flux + 0.12 * 10**np.clip(-0.24*(mag-6), -3, 1), 0, 1.45)
+    codes = np.array([HIPPARCOS_DEPTH_SOURCE if s.catalog == "hipparcos" else GAIA_DR3_DEPTH_SOURCE
+                      for s in selected], dtype=np.uint8)
+    return StarField(positions.astype('f'), colors.astype('f'), (angular*distance).astype('f'),
+                     intensity.astype('f'), np.where(near, 0.9, 0.5).astype('f'), codes, donors.seed)
+
+
+def _rectangle_radius(xy, aspect):
+    return np.max(np.abs(xy) / (aspect, 1), axis=1)
+
+
+def _photo_edge(stars, aspect, home_z):
+    """Blend faint estimated depths toward the halo while preserving arrival rays."""
+    if not stars.count:
+        return stars
+    z = stars.positions[:, 2]
+    footprint = stars.positions[:, :2] / np.maximum(0.05, 1 - z[:, None] / home_z)
+    edge = np.clip((_rectangle_radius(footprint, aspect) - 0.85) / 0.15, 0, 1)
+    edge = edge**2 * (3 - 2 * edge)
+    bright_limit = min(0.38, np.percentile(stars.intensities, 80))
+    faint = np.clip((bright_limit - stars.intensities) / 0.26, 0, 1)
+    weight = edge * faint * (stars.source_codes == ESTIMATED_DEPTH_SOURCE) * (z < _VOYAGE_LAUNCH_Z - 0.05)
+    depth = z + 0.7 * weight * (np.clip(z, -3.5, 0.6) - z)
+    ray_scale = 1 + (z - depth) / np.maximum(0.05, _VOYAGE_LAUNCH_Z - z)
+    xy = stars.positions[:, :2] * ray_scale[:, None]
+    return replace(stars, positions=np.column_stack((xy, depth)).astype('f'),
+                   radii=(stars.radii * ray_scale * (1 - 0.08 * weight)).astype('f'),
+                   intensities=(stars.intensities * (1 - 0.06 * weight)).astype('f'))
+
+
+def _launch_appearance(field, aspect, focal):
+    """Measure rectangular radius and approximate displayed peak at launch."""
+    distance = _VOYAGE_LAUNCH_Z - field.positions[:, 2]
+    safe_distance = np.maximum(0.05, distance)
+    radius = _rectangle_radius(field.positions[:, :2] * (_VOYAGE_LAUNCH_Z / safe_distance[:, None]), aspect)
+    radius[distance <= 0.05] = np.inf
+    angular = field.radii / safe_distance
+    # Match the renderer's one-pixel filter on faint undersampled stars.
+    flux = np.clip((focal * angular / 4)**2, 0.11, 1)
+    brightness = (field.colors @ _LUMA_WEIGHTS) * field.intensities * flux**(1 / 2.4)
+    return radius, angular, brightness
+
+
+def _voyage_halo(photo, background, aspect, home_z, rng):
+    """Fill the deficit left by the photo and catalog in each surrounding annulus."""
+    focal = 640 * home_z / max(1, aspect)
+    radius, angular, brightness = _launch_appearance(photo, aspect, focal)
+    outer = (radius >= 0.5) & (radius <= 1)
+    if not outer.any():
+        return None
+    # The ambient sky overlaps the photo's outer rim. Photo stars at different
+    # depths project inside that rim at launch and can leave a narrow deficit.
+    edges = np.concatenate(([0.65, 0.78, 0.88, 0.95], np.linspace(1, 3.6, 14)))
+    areas = 4 * aspect * np.diff(edges**2)
+    center = (edges[1:] + edges[:-1]) / 2
+    taper = np.clip((3.6 - center) / 2.0, 0, 1)
+    taper = taper**2 * (3 - 2 * taper)
+    overlap = np.clip((center - 0.65) / 0.25, 0, 1)
+    overlap = overlap**2 * (3 - 2 * overlap)
+    thresholds = np.quantile(brightness[outer], [0.25, 0.60, 0.88])
+    photo_bins = np.searchsorted(thresholds, brightness)
+    sky_radius, sky_bins = [radius], [photo_bins]
+    for field in background:
+        r, _, light = _launch_appearance(field, aspect, focal)
+        sky_radius.append(r)
+        sky_bins.append(np.searchsorted(thresholds, light))
+    sky_radius = np.concatenate(sky_radius)
+    sky_bins = np.concatenate(sky_bins)
+
+    donors, locations, depths = [], [], []
+    for band in range(len(thresholds) + 1):
+        ids = np.flatnonzero(outer & (photo_bins == band))
+        if not len(ids):
+            continue
+        radii = sky_radius[sky_bins == band]
+        inside = np.count_nonzero((radii >= 0.5) & (radii <= 1)) / (3 * aspect)
+        ambient = np.count_nonzero((radii >= 3.4) & (radii < 4.6)) / (4 * aspect * (4.6**2 - 3.4**2))
+        existing, _ = np.histogram(radii, bins=edges)
+        target = areas * (ambient + (inside - ambient) * taper)
+        deficit = np.maximum(0, target - existing) * overlap
+        for low, high, n in zip(edges[:-1], edges[1:], np.rint(np.maximum(0, deficit)).astype(int)):
+            ids_sample = rng.choice(ids, n)
+            r = np.sqrt(rng.uniform(low**2, high**2, n))
+            edge = rng.choice([-1, 1], n)
+            along = rng.uniform(-1, 1, n)
+            vertical = rng.random(n) < 0.5
+            xy = np.column_stack((np.where(vertical, edge, along) * aspect, np.where(vertical, along, edge)))
+            z = np.clip(photo.positions[ids_sample, 2], -3.5, 0.6)
+            mix = np.clip((r - 1) / 0.6, 0, 1)
+            z += (rng.uniform(-3.5, 0.6, n) - z) * mix**2 * (3 - 2 * mix)
+            donors.append(ids_sample)
+            locations.append(xy * (r * (1 - z / _VOYAGE_LAUNCH_Z))[:, None])
+            depths.append(z)
+    ids = np.concatenate(donors)
+    z = np.concatenate(depths)
+    return StarField(np.column_stack((np.concatenate(locations), z)).astype('f'), photo.colors[ids],
+                     (angular[ids] * (_VOYAGE_LAUNCH_Z - z)).astype('f'), photo.intensities[ids],
+                     np.zeros(len(ids), 'f'), np.zeros(len(ids), 'B'), photo.seed)
+
+
+def augment_starship_corridor_starfield(
+    stars: StarField, *, aspect: float, fov_y_deg: float = 45.0, corridor_z_max: float = 9.0,
+    corridor_count: int | None = None, ambient_count: int | None = None, seed: int = 42,
+    widefield_sources: Sequence[GaiaSource] = (), field_center_radec: tuple[float, float] | None = None,
+    field_fov_deg: tuple[float, float] | None = None, sky_to_image=((-1., 0.), (0., 1.)),
+    optical: bool = False,
+) -> StarField:
+    """Join photo stars to the voyage sky. Optical mode uses a sparse, flux-mapped field."""
+    if not 0.0 < aspect < math.inf or not 0.8 <= corridor_z_max < math.inf:
+        raise ValueError("Aspect must be positive and corridor_z_max must be at least 0.8")
+    if corridor_count is None:
+        corridor_count = 1550 if optical else int(np.clip(round(2.0 * stars.count), 3200, 14000))
+    if ambient_count is None:
+        ambient_count = 2700 if optical else int(np.clip(round(3.2 * stars.count), 4500, 20000))
+    if any(not isinstance(count, (int, np.integer)) or count < 0 for count in (corridor_count, ambient_count)):
+        raise ValueError("Star counts must be nonnegative integers")
+    home_z = default_camera_z(fov_y_deg)
+    rng = np.random.default_rng(seed)
+    if optical:
+        if corridor_z_max < 1.0:
+            raise ValueError("Optical corridor_z_max must be at least 1.0")
+        return _optical_voyage_stars(stars, aspect, home_z, corridor_z_max, corridor_count, ambient_count, rng,
+                                    widefield_sources, field_center_radec, field_fov_deg, sky_to_image)
+    photo = _photo_edge(stars, aspect, home_z)
+    z = rng.uniform(0.8, corridor_z_max, corridor_count)
+    phi = rng.uniform(0.0, math.tau, corridor_count)
+    # Sample by area and widen the outer corridor toward the deep-space end.
+    outer = (2.0 + 0.26 * z) * max(1.0, aspect**0.35)
+    radial = np.sqrt(rng.uniform(0.22**2, outer**2))
+    close_count = corridor_count // 10 if corridor_z_max >= 1.2 else 0
+    z[:close_count] = rng.uniform(1.2, corridor_z_max, close_count)
+    radial[:close_count] = np.sqrt(rng.uniform(0.35**2, 1.8**2, close_count))
+    corridor = np.column_stack((radial * np.cos(phi), radial * np.sin(phi), z))
+    direction = rng.normal(size=(ambient_count, 3))
+    direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+    distance = rng.uniform(5.5, 16.0, ambient_count)
+    ambient = direction * distance[:, None]
+
+    count = corridor_count + ambient_count
+    if stars.count:
+        donors = rng.integers(stars.count, size=count)
+        colors = stars.colors[donors]
+        intensity = stars.intensities[donors]
+        angular = stars.radii[donors] / np.maximum(home_z - stars.positions[donors, 2], 0.05)
+    else:
+        colors = rng.uniform(0.68, 1.0, (count, 3))
+        intensity = rng.uniform(0.10, 0.55, count)
+        angular = rng.uniform(0.0015, 0.005, count)
+    corridor_radii = 2.25 * angular[:corridor_count]
+    if stars.count:
+        # Limit initial glare, keeping a strong increase in angular size on approach.
+        launch_angular = photo.radii[donors[:close_count]] / np.maximum(
+            0.05, _VOYAGE_LAUNCH_Z - photo.positions[donors[:close_count], 2])
+        corridor_radii[:close_count] = launch_angular * np.clip(_VOYAGE_LAUNCH_Z - z[:close_count], 0.55, 5)
+    ambient_radii = angular[corridor_count:] * distance
+    extra = StarField(np.concatenate((corridor, ambient)).astype('f'), colors.astype('f'),
+                      np.concatenate((corridor_radii, ambient_radii)).astype('f'), intensity.astype('f'),
+                      np.zeros(count, np.float32), np.zeros(count, np.uint8), stars.seed)
+    real = None
+    if widefield_sources and field_center_radec is not None and field_fov_deg is not None:
+        real = _project_voyage_catalog(widefield_sources, field_center_radec, field_fov_deg, sky_to_image,
+                                       aspect, corridor_z_max, photo)
+    halo = _voyage_halo(photo, [extra] if real is None else [extra, real], aspect, home_z, rng)
+    fields = [field for field in (photo, extra, halo, real) if field is not None]
+    return StarField(**{key: np.concatenate([getattr(f, key) for f in fields])
+                        for key in ("positions", "colors", "radii", "intensities", "confidences", "source_codes")},
+                     seed=stars.seed)
+
+
+def _optical_voyage_stars(stars, aspect, home_z, z_max, corridor_count, ambient_count, rng,
+                          sources, center, fov, sky_to_image) -> StarField:
+    launch_z = 2.85 * home_z
+    z = rng.uniform(1.0, z_max, corridor_count)
+    phi = rng.uniform(0.0, math.tau, corridor_count)
+    outer = (2.5 + 0.20 * z) * max(1.0, aspect**0.35)
+    radial = np.sqrt(rng.uniform(0.35**2, outer**2))
+    close = corridor_count // 10
+    radial[:close] = np.sqrt(rng.uniform(0.35**2, 1.60**2, close))
+    corridor = np.column_stack((radial * np.cos(phi), radial * np.sin(phi), z))
+    direction = rng.normal(size=(ambient_count, 3))
+    direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+    distance = rng.uniform(12.0, 24.0, ambient_count)
+    sky = direction * distance[:, None] + (0.0, 0.0, launch_z)
+
+    count = corridor_count + ambient_count
+    # Inverse CDF of a truncated power law gives a sparse bright tail.
+    slope = -1.45
+    intensity = (0.15**slope + rng.random(count) * (1.25**slope - 0.15**slope))**(1.0 / slope)
+    angular = 0.0033 + 0.0015 * np.sqrt(intensity)
+    if stars.count:
+        colors = stars.colors[rng.integers(stars.count, size=count)]
+    else:
+        color_index = np.clip(rng.normal(0.85, 0.65, count), -0.4, 3.0)
+        colors = np.column_stack([np.interp(color_index, [-0.4, 0.8, 3.0], channel)
+                                  for channel in ([0.62, 1, 1], [0.77, 0.97, 0.6], [1, 0.92, 0.34])])
+    corridor_radius = angular[:corridor_count] * np.clip(launch_z - z, 1.3, 5.0)
+    extra = StarField(np.concatenate((corridor, sky)).astype("f"), colors.astype("f"),
+                      np.concatenate((corridor_radius, angular[corridor_count:] * distance)).astype("f"),
+                      intensity.astype("f"), np.zeros(count, "f"), np.zeros(count, "B"), stars.seed)
+    fields = [stars, extra]
+    if sources and center is not None and fov is not None:
+        catalog = _project_voyage_catalog(sources, center, fov, sky_to_image, aspect, z_max, stars,
+                                          optical=True, launch_z=launch_z)
+        if catalog is not None:
+            fields.append(catalog)
+    return StarField(**{key: np.concatenate([getattr(field, key) for field in fields])
+                        for key in ("positions", "colors", "radii", "intensities", "confidences", "source_codes")},
+                     seed=stars.seed)
 
 
 def _unblended_centers(

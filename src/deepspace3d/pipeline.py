@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cached_property, partial
 import json
 import logging
 import math
@@ -21,14 +21,16 @@ from PIL import Image
 
 from .astro_catalog import (
     GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaCatalogCache, GaiaCone, HipparcosCatalogCache,
-    _scale_wcs, check_cancelled, query_gaia_dr3_cone, query_hipparcos_cone, resolve_target_hint, solve_image_wcs,
+    _scale_wcs, check_cancelled, query_gaia_dr3_cone, query_hipparcos_cone, query_widefield_catalog_stars, resolve_target_hint, solve_image_wcs,
 )
 from .camera_paths import (
     CAMERA_TEMPLATES,
+    STARSHIP_ORBIT_RANGE,
     _crop_camera_path,
     build_camera_template,
     build_interstellar_flythrough_path,
     build_isolated_orbit_path,
+    build_starship_voyage_path,
     estimate_luminous_focus,
     estimate_salient_focus,
     estimate_secondary_focus,
@@ -41,11 +43,13 @@ from .hardware import gpu_vram_gb
 from .io_loader import _find_layer, load_image_rgb_float32
 from .nebula_depth import LocalEdit, NebulaDepthConfig
 from .presets import TARGET_PROFILES, TARGET_TYPES, PostProcessConfig, _project_focus_uv, apply_post_process, detect_target_type
+from .gaussian_cloud import GaussianNebulaCloud
+from .renderers.wgpu_gaussian_renderer import GaussianRenderConfig, WgpuGaussianRenderer
 from .renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
 from .renderers.wgpu_volume_renderer import VolumeRenderConfig, WgpuVolumeRenderer
 from .star_separation import (
-    SeparatedScene, StarSeparationConfig, StarSpriteAtlas, augment_surrounding_starfield, extract_star_sprite_atlas,
-    separate_stars_and_nebula,
+    SeparatedScene, StarSeparationConfig, StarSpriteAtlas, augment_starship_corridor_starfield,
+    augment_surrounding_starfield, extract_star_sprite_atlas, separate_stars_and_nebula,
 )
 from .video_export import VideoWriter, _crop_fractions, resolve_output_dimensions, transcode_share_video
 from .volume_grid import NebulaVolume, VolumeGridConfig, build_nebula_volume
@@ -91,6 +95,7 @@ class VolumeSceneConfig:
     astrometry_hint: str | None = None
     depth_map_path: Path | None = None
     thickness_map_path: Path | None = None
+    cavity_mode: bool = False
 
     def __post_init__(self) -> None:
         if self.astrometry_hint is not None and not isinstance(self.astrometry_hint, str):
@@ -105,7 +110,7 @@ class CameraExportConfig:
 
     camera_mode: str = "cinematic"
     dolly_fraction: float = 0.46
-    orbit_deg: float = 14.0
+    orbit_deg: float | None = None
     focus_xy: tuple[float, float] | None = None
     duration_sec: float = 10.0
     fps: int = 30
@@ -119,6 +124,11 @@ class CameraExportConfig:
     focus_arc_bows: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
+        if self.camera_mode == "starship_voyage":
+            if self.orbit_deg is not None and not STARSHIP_ORBIT_RANGE[0] <= self.orbit_deg <= STARSHIP_ORBIT_RANGE[1]:
+                raise ValueError("Starship sweep must be in [15, 60] degrees")
+        elif self.orbit_deg is None:
+            object.__setattr__(self, "orbit_deg", 14.0)
         validate_focus_bows(self.focus_arc_bows)
         if len(self.focus_points) > 6 or any(
             len(p) != 2 or not all(map(math.isfinite, p)) for p in self.focus_points
@@ -130,7 +140,7 @@ class CameraExportConfig:
 class PreparedVolumeScene:
     sample_name: str
     reference_preview: np.ndarray
-    volume: NebulaVolume | HdNebulaCloud
+    volume: NebulaVolume | HdNebulaCloud | GaussianNebulaCloud
     stars: StarField
     auto_focus_xy: tuple[float, float]
     wcs_solver: str | None
@@ -154,9 +164,57 @@ class PreparedVolumeScene:
     gaia_requested: bool = False
     single_image: bool = False
     residual_star_count: int = 0
+    wcs_center_radec: tuple[float, float] | None = None
+    wcs_fov_deg: tuple[float, float] | None = None
+    sky_to_image: tuple[tuple[float, float], tuple[float, float]] = ((-1., 0.), (0., 1.))
+    widefield_catalog_count: int = 0
+    photo_star_count: int = 0
+    local_edits: tuple[LocalEdit, ...] = ()
+    _starship_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    @cached_property
+    def _starship_focus(self) -> tuple[float, float]:
+        if self.starless_working is None:
+            return self.auto_focus_xy
+        return estimate_luminous_focus(self.starless_working)
+
+    def default_camera_focus(self, camera_mode: str) -> tuple[float, float]:
+        return self._starship_focus if camera_mode == "starship_voyage" else self.auto_focus_xy
+
+    @cached_property
+    def _starship_scene(self) -> PreparedVolumeScene:
+        if self.starless_working is None:
+            raise ValueError("Starship voyage requires the prepared starless image")
+        start = time.perf_counter()
+        fov = self.volume.fov_y_deg
+        target = self.resolved_target_type
+        depth = self.depth_config or NebulaDepthConfig(preset=TARGET_PROFILES[target].depth_preset)
+        hd = self.hd_config or HdCloudConfig(fov_y_deg=fov, seed=self.stars.seed)
+        depth = replace(depth, cavity_mode=depth.cavity_mode or target == "emission")
+        hd = replace(hd, floating_sky_cut=True, veil_strength=0.0 if target == "galaxy" else 0.42)
+        volume = build_hd_nebula_cloud(
+            self.starless_working, star_xy=self.star_peak_xy, depth_config=depth, config=hd,
+            depth_input=self.depth_input, thickness_input=self.thickness_input, local_edits=self.local_edits,
+        )
+        sources = ()
+        if self.gaia_requested and self.wcs_center_radec and self.wcs_fov_deg:
+            sources = query_widefield_catalog_stars(*self.wcs_center_radec, inner_fov_deg=self.wcs_fov_deg,
+                                                    cache_dir=_ROOT / ".cache" / "gaia")
+        stars = augment_starship_corridor_starfield(
+            self.stars, aspect=self.aspect, fov_y_deg=fov, seed=self.stars.seed, widefield_sources=sources,
+            field_center_radec=self.wcs_center_radec, field_fov_deg=self.wcs_fov_deg, sky_to_image=self.sky_to_image,
+            optical=True,
+        )
+        catalog_count = int(np.count_nonzero(stars.source_codes[self.stars.count:]))
+        return replace(self, volume=volume, stars=stars, _native_photometry=False, photo_star_count=self.stars.count,
+                       depth_config=depth, hd_config=hd,
+                       widefield_catalog_count=catalog_count,
+                       build_volume_sec=time.perf_counter() - start)
 
     @property
     def engine(self) -> str:
+        if isinstance(self.volume, GaussianNebulaCloud):
+            return "gaussian_cloud"
         return "hd_cloud" if isinstance(self.volume, HdNebulaCloud) else "volume_r5"
 
     @property
@@ -251,6 +309,21 @@ def _volume_star_config(
     return replace(config, gaia_wcs=wcs, gaia_sources=sources, hipparcos_sources=hipparcos), solver
 
 
+def _voyage_wcs(config: StarSeparationConfig) -> dict:
+    wcs = config.gaia_wcs
+    if wcs is None:
+        return {}
+    width, height = wcs.pixel_shape
+    center = wcs.pixel_to_world((width-1)/2, (height-1)/2).icrs
+    matrix = wcs.pixel_scale_matrix
+    scale = np.linalg.norm(matrix, axis=0)
+    inverse = np.linalg.inv(matrix / scale)
+    inverse[1] *= -1  # Raster rows point down in the photo, world Y points up.
+    fov = np.degrees(2 * np.arctan(np.radians(scale * (width, height)) / 2))
+    return dict(wcs_center_radec=(float(center.ra.deg), float(center.dec.deg)),
+                wcs_fov_deg=tuple(fov.tolist()), sky_to_image=tuple(map(tuple, inverse.tolist())))
+
+
 def _volume_source_paths(path: Path) -> tuple[Path, Path | None, Path | None]:
     if not path.is_dir():
         return path, None, None
@@ -289,7 +362,8 @@ def _reconstruct_volume(
     scene = PreparedVolumeScene(
         image_set.name, reference, volume, layers.stars, focus_xy, solver, matched, build_sec,
         volume.aspect, _native_photometry=native_photometry,
-        auto_focus_b_xy=estimate_secondary_focus(layers.starless, focus_xy),
+        auto_focus_b_xy=estimate_secondary_focus(layers.starless, focus_xy), starless_working=layers.starless,
+        **_voyage_wcs(star_config),
     )
     return scene, len(star_config.gaia_sources or ())
 
@@ -335,6 +409,7 @@ def _reconstruct_hd_cloud(
     image_set: SceneImageSet, reference: np.ndarray, config: HdCloudConfig, *,
     use_gaia: bool, prefer_starnet: bool = False, on_progress: Progress | None = None,
     local_edits: Sequence[LocalEdit] = (), depth_preset: str = "auto",
+    cavity_mode: bool = False,
     astrometry_hint: str | None = None, depth_input: np.ndarray | None = None, thickness_input: np.ndarray | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[PreparedVolumeScene, int]:
@@ -362,7 +437,7 @@ def _reconstruct_hd_cloud(
              else estimate_salient_focus(layers.starless))
     _build_stage(3, "reconstruct", on_progress, cancel_event)
     started = time.perf_counter()
-    depth_config = NebulaDepthConfig(preset=depth_preset, depth_range=config.depth_range)
+    depth_config = NebulaDepthConfig(preset=depth_preset, depth_range=config.depth_range, cavity_mode=cavity_mode)
     stars = layers.stars
     tile_size = 2 * round(32 * max(1.0, scale)) + 1
     # More resolved PSFs need wide cutouts rather than 17px compact cores.
@@ -392,7 +467,8 @@ def _reconstruct_hd_cloud(
         hipparcos_matched_stars=int(np.count_nonzero(stars.source_codes == HIPPARCOS_DEPTH_SOURCE)),
         auto_focus_b_xy=estimate_secondary_focus(layers.starless, focus),
         depth_input=depth_input, thickness_input=thickness_input, stars_image=_rgb8(stars_image),
-        starless_working=starless, star_peak_xy=layers.peak_xy, depth_config=depth_config, hd_config=config,
+        starless_working=starless, star_peak_xy=layers.peak_xy, depth_config=depth_config,
+        hd_config=config, local_edits=tuple(local_edits), **_voyage_wcs(star_config),
     )
     return scene, len(star_config.gaia_sources or ())
 
@@ -406,7 +482,7 @@ def prepare_volume_scene(
             depth_range=cfg.depth_range, cloud_thickness=cfg.cloud_thickness,
             depth_samples=cfg.depth_samples, seed=cfg.seed,
         )
-        reconstruct = partial(_reconstruct_hd_cloud, local_edits=cfg.local_edits)
+        reconstruct = partial(_reconstruct_hd_cloud, local_edits=cfg.local_edits, cavity_mode=cfg.cavity_mode)
     elif cfg.engine == "volume_r5":
         grid = VolumeGridConfig(
             mode=cfg.volume_mode, grid_long_edge=cfg.grid_long_edge, depth_slices=cfg.depth_slices, seed=cfg.seed,
@@ -465,24 +541,31 @@ def prepare_volume_scene(
     check_cancelled(cancel_event)
     scene = replace(
         scene, resolved_target_type=target, gaia_requested=cfg.use_gaia, single_image=not layers,
-        residual_star_count=_count_residual_stars(scene.starless_working) if not layers else 0,
+        residual_star_count=_count_residual_stars(scene.starless_working) if scene.engine == "hd_cloud" and not layers else 0,
         _sample_dir=path if path.is_dir() else None, _input_paths=tuple(input_paths),
     )
     _build_stage(4, "ready", on_progress, cancel_event)
     return scene
 
 
-def apply_local_edits_to_scene(scene: PreparedVolumeScene, local_edits: Sequence[LocalEdit]) -> PreparedVolumeScene:
+def apply_local_edits_to_scene(
+    scene: PreparedVolumeScene, local_edits: Sequence[LocalEdit], *, cavity_mode: bool | None = None,
+) -> PreparedVolumeScene:
     """Replace the HD cloud geometry using the complete set of edits."""
     if not isinstance(scene.volume, HdNebulaCloud) or scene.starless_working is None:
         raise ValueError("Local edits require a prepared HD cloud scene")
     start = time.perf_counter()
+    depth_config = scene.depth_config
+    if cavity_mode is not None:
+        depth_config = replace(depth_config or NebulaDepthConfig(), cavity_mode=cavity_mode)
+    edits = tuple(local_edits)
     cloud = build_hd_nebula_cloud(
-        scene.starless_working, star_xy=scene.star_peak_xy, depth_config=scene.depth_config,
+        scene.starless_working, star_xy=scene.star_peak_xy, depth_config=depth_config,
         depth_input=scene.depth_input, thickness_input=scene.thickness_input,
-        config=scene.hd_config, local_edits=tuple(local_edits), _photometry=scene.volume._photometry,
+        config=scene.volume.config, local_edits=edits, _photometry=scene.volume._photometry,
     )
-    return replace(scene, volume=cloud, build_volume_sec=time.perf_counter() - start)
+    return replace(scene, volume=cloud, depth_config=depth_config, local_edits=edits,
+                   build_volume_sec=time.perf_counter() - start)
 
 
 def _count_residual_stars(rgb: np.ndarray | None) -> int:
@@ -507,11 +590,12 @@ def inspect_scene_quality(scene: PreparedVolumeScene, metrics: dict | None = Non
     warnings = []
     if scene.gaia_requested and not scene.wcs_solver:
         warnings.append("WCS 解析失败，已使用估算星深。可填写天体名或坐标后重新构建。")
-    psnr = metrics.get("first_frame_psnr_db")
-    if psnr is not None and psnr < 34:
-        warnings.append(f"首帧 PSNR 偏低（{psnr:.1f} dB）。")
-    if metrics.get("max_black_pixels_per_frame", 0) > 0:
-        warnings.append("导出画面存在纯黑像素，请检查边界与黑场。")
+    if scene.engine != "gaussian_cloud" and metrics.get("camera_mode") != "starship_voyage":
+        psnr = metrics.get("first_frame_psnr_db")
+        if psnr is not None and psnr < 34:
+            warnings.append(f"首帧 PSNR 偏低（{psnr:.1f} dB）。")
+        if metrics.get("max_black_pixels_per_frame", 0) > 0:
+            warnings.append("导出画面存在纯黑像素，请检查边界与黑场。")
     if scene.single_image and scene.stars.count < 5:
         warnings.append("单图分离检测到的星点偏少，可导入恒星图。")
     if scene.single_image and scene.residual_star_count >= max(3, scene.stars.count * 0.02):
@@ -635,7 +719,7 @@ def _build_camera_path(
     if not math.isfinite(cam_cfg.duration_sec) or cam_cfg.duration_sec <= 0 or cam_cfg.fps < 1:
         raise ValueError("duration_sec and fps must be positive")
     count = round(cam_cfg.duration_sec * cam_cfg.fps)
-    focus = scene.auto_focus_xy if cam_cfg.focus_xy is None else cam_cfg.focus_xy
+    focus = scene.default_camera_focus(cam_cfg.camera_mode) if cam_cfg.focus_xy is None else cam_cfg.focus_xy
     volume = scene.volume
     if len(focus) != 2 or not all(math.isfinite(value) for value in focus):
         raise ValueError("focus_xy must contain two finite coordinates")
@@ -647,7 +731,13 @@ def _build_camera_path(
         focus = points[0]
     common = dict(num_frames=count, fps=cam_cfg.fps, fov_y_deg=volume.fov_y_deg, focus_xy=focus)
     _, framing_scale = _crop_fractions(scene.aspect, aspect)
-    if cam_cfg.camera_mode == "turntable" and scene.engine == "hd_cloud":
+    if cam_cfg.camera_mode == "starship_voyage":
+        path = build_starship_voyage_path(
+            **common, sweep_deg=_camera_orbit_deg(scene, cam_cfg),
+            elevation_deg=14.0 if scene.resolved_target_type == "galaxy" else 9.0,
+        )
+        path = _crop_camera_path(path, framing_scale)
+    elif cam_cfg.camera_mode == "turntable" and scene.engine == "hd_cloud":
         h, w = volume.main_depth.shape
         col = int(np.clip((1 + focus[0] / volume.aspect) * w / 2, 0, w - 1))
         row = int(np.clip((1 - focus[1]) * h / 2, 0, h - 1))
@@ -681,6 +771,21 @@ def _build_camera_path(
     return path, focus
 
 
+def _scene_for_camera(scene: PreparedVolumeScene, camera_mode: str) -> PreparedVolumeScene:
+    if camera_mode == "starship_voyage" and not (
+        isinstance(scene.volume, HdNebulaCloud) and scene.volume.config.floating_sky_cut
+    ):
+        with scene._starship_lock:
+            return scene._starship_scene
+    return scene
+
+
+def _camera_orbit_deg(scene: PreparedVolumeScene, config: CameraExportConfig) -> float:
+    if config.orbit_deg is not None:
+        return config.orbit_deg
+    return 45.0 if scene.resolved_target_type == "galaxy" else 32.0
+
+
 def _camera_stars(scene: PreparedVolumeScene, camera_mode: str) -> StarField:
     if camera_mode == "interstellar" or (camera_mode == "turntable" and scene.engine == "volume_r5"):
         return augment_surrounding_starfield(
@@ -700,9 +805,10 @@ def _render_preview_with_pose(
     # Round height up so the preview's ray cone stays inside the export cone.
     height = math.ceil(preview_width / video_aspect)
     pose = path.poses[round(progress_t * (path.num_frames - 1))]
+    scene = _scene_for_camera(scene, cam_cfg.camera_mode)
     stars = _camera_stars(scene, cam_cfg.camera_mode)
     with preview_renderer(scene, stars, preview_width, height, lightweight=False,
-                          post_process=cam_cfg.post_process) as (renderer, config):
+                          post_process=cam_cfg.post_process, camera_mode=cam_cfg.camera_mode) as (renderer, config):
         frame = renderer.render_frame(pose, config)
     return _grade_frame(frame, cam_cfg.post_process, focus, pose, cam_cfg.camera_mode in ("dual_focus", "multi_focus")), pose
 
@@ -743,14 +849,16 @@ def render_preview_sequence(
     height = max(1, math.ceil(preview_width * min(1.0, 1 / aspect)))
     count = min(max_frames, max(24, round(cam_cfg.duration_sec * 15)))
     indices = np.rint(np.linspace(0, path.num_frames - 1, count)).astype(np.intp)
-    stars = _camera_stars(scene, cam_cfg.camera_mode)
     if on_progress:
         on_progress(0, count, "upload")
+    scene = _scene_for_camera(scene, cam_cfg.camera_mode)
     if cancel_event is not None and cancel_event.is_set():
         return [], 0
 
+    stars = _camera_stars(scene, cam_cfg.camera_mode)
     frames = []
-    with preview_renderer(scene, stars, width, height, post_process=cam_cfg.post_process) as (renderer, config):
+    with preview_renderer(scene, stars, width, height, post_process=cam_cfg.post_process,
+                          camera_mode=cam_cfg.camera_mode) as (renderer, config):
         for done, index in enumerate(indices, start=1):
             if cancel_event is not None and cancel_event.is_set():
                 return [], 0
@@ -764,17 +872,21 @@ def render_preview_sequence(
     return frames, count / cam_cfg.duration_sec
 
 
-def _hd_render_config(width: int, height: int, post_process: PostProcessConfig) -> HdCloudRenderConfig:
+def _hd_render_config(
+    width: int, height: int, post_process: PostProcessConfig, *,
+    floating_mode: bool = False, photo_star_count: int = 0,
+) -> HdCloudRenderConfig:
     return HdCloudRenderConfig(width, height, calibrate_sprite_flux=True,
-                               closeup_sharpen=post_process.closeup_sharpen, micro_filament=post_process.micro_filament)
+                               closeup_sharpen=post_process.closeup_sharpen, micro_filament=post_process.micro_filament,
+                               floating_mode=floating_mode, photo_star_count=photo_star_count)
 
 
 @contextmanager
 def preview_renderer(scene: PreparedVolumeScene, stars: StarField, width: int, height: int, *, lightweight=True,
-                     native_textures=False, post_process: PostProcessConfig = PostProcessConfig()):
+                     native_textures=False, post_process: PostProcessConfig = PostProcessConfig(), camera_mode: str = ""):
     """Upload once and hold the scene until the consumer releases its preview session."""
     volume = scene.volume
-    if isinstance(volume, HdNebulaCloud) and lightweight:
+    if isinstance(volume, HdNebulaCloud) and lightweight and not volume.config.floating_sky_cut:
         # Filter the GPU input planes once. At preview resolution this also
         # avoids supersampling and resizing every frame for flux calibration.
         photo_h, photo_w = volume.main_depth.shape
@@ -793,7 +905,13 @@ def preview_renderer(scene: PreparedVolumeScene, stars: StarField, width: int, h
     if isinstance(volume, HdNebulaCloud):
         upload_args = (volume, stars, scene.sprites)
         renderer_type = WgpuHdCloudRenderer
-        render_config = _hd_render_config(width, height, post_process)
+        render_config = _hd_render_config(width, height, post_process,
+                                          floating_mode=volume.config.floating_sky_cut,
+                                          photo_star_count=scene.photo_star_count)
+    elif isinstance(volume, GaussianNebulaCloud):
+        upload_args = (volume, stars)
+        renderer_type = WgpuGaussianRenderer
+        render_config = GaussianRenderConfig(width, height)
     else:
         upload_args = (volume, stars)
         renderer_type = WgpuVolumeRenderer
@@ -843,6 +961,7 @@ def export_scene_video(
     _check_video_output_dir(scene, out_dir)
     size = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
     path, focus = _build_camera_path(scene, cam_cfg, size[0] / size[1])
+    scene = _scene_for_camera(scene, cam_cfg.camera_mode)
     reference = _crop_reference(scene.reference_preview, scene.aspect, size)
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics = _render_volume_video(
@@ -850,10 +969,11 @@ def export_scene_video(
         center_peak_crop=cam_cfg.camera_mode != "turntable",
         native_photometry=scene._native_photometry, sprites=scene.sprites, on_progress=on_progress,
         post_process=cam_cfg.post_process, focus_xy=focus, dual_focus=cam_cfg.camera_mode in ("dual_focus", "multi_focus"),
+        starship=cam_cfg.camera_mode == "starship_voyage", photo_star_count=scene.photo_star_count,
     )
     master = out_dir / f"{scene.sample_name}_flythrough.mp4"
     metrics.update(
-        camera_mode=cam_cfg.camera_mode, dolly_fraction=cam_cfg.dolly_fraction, orbit_deg=cam_cfg.orbit_deg,
+        camera_mode=cam_cfg.camera_mode, dolly_fraction=cam_cfg.dolly_fraction, orbit_deg=_camera_orbit_deg(scene, cam_cfg),
         aspect_preset=cam_cfg.aspect_preset,
         engine=scene.engine, resolved_volume_mode=scene.engine if isinstance(scene.volume, HdNebulaCloud) else scene.volume.mode,
         focus_xy=focus, wcs_solver=scene.wcs_solver,
@@ -861,6 +981,8 @@ def export_scene_video(
         hipparcos_matched_stars=scene.hipparcos_matched_stars,
         video_path=str(master),
     )
+    if cam_cfg.camera_mode == "starship_voyage":
+        metrics.update(widefield_catalog_count=scene.widefield_catalog_count, photo_star_count=scene.photo_star_count)
     if cam_cfg.camera_mode == "dual_focus":
         metrics["focus_b_xy"] = scene.auto_focus_b_xy if cam_cfg.focus_b_xy is None else cam_cfg.focus_b_xy
     if on_progress and cam_cfg.also_export_1080p and max(size) > 1920:
@@ -936,7 +1058,7 @@ def _render_volume_video(
     out_dir: Path,
     sample_name: str,
     reference: np.ndarray,
-    volume: NebulaVolume | HdNebulaCloud,
+    volume: NebulaVolume | HdNebulaCloud | GaussianNebulaCloud,
     stars: StarField,
     path: CameraPath,
     *,
@@ -947,17 +1069,24 @@ def _render_volume_video(
     post_process: PostProcessConfig = PostProcessConfig(),
     focus_xy: tuple[float, float] = (0.0, 0.0),
     dual_focus: bool = False,
+    starship: bool = False,
+    photo_star_count: int = 0,
 ) -> dict[str, object]:
     height, width = reference.shape[:2]
     hd = isinstance(volume, HdNebulaCloud)
     if hd:
-        config = _hd_render_config(width, height, post_process)
+        config = _hd_render_config(width, height, post_process, floating_mode=starship, photo_star_count=photo_star_count)
         renderer_type = WgpuHdCloudRenderer
+    elif isinstance(volume, GaussianNebulaCloud):
+        config = GaussianRenderConfig(width, height)
+        renderer_type = WgpuGaussianRenderer
     else:
         config = VolumeRenderConfig(width, height)
         renderer_type = WgpuVolumeRenderer
     peak = path.num_frames // 2
     key_indices = {0, path.num_frames // 4, peak, 3 * path.num_frames // 4}
+    if starship:
+        key_indices = {round(index / 359 * (path.num_frames - 1)) for index in (0, 160, 270, 359)}
     key_frames: dict[str, np.ndarray] = {}
     video_path = out_dir / f"{sample_name}_flythrough.mp4"
     last_luma: np.ndarray | None = None
@@ -971,10 +1100,10 @@ def _render_volume_video(
         if hd:
             upload_ms = renderer.upload_scene(volume, stars, sprites)
         else:
-            if native_photometry:
+            if native_photometry and isinstance(volume, NebulaVolume):
                 stars = _calibrate_native_star_flux(renderer, volume, stars, path.poses[0], config, reference)
             upload_ms = renderer.upload_scene(volume, stars)
-        adapter = renderer.adapter_info if hd else None
+        adapter = renderer.adapter_info if hd or starship else None
         start = time.perf_counter()
         with VideoWriter(video_path, width, height, path.fps) as video:
             for index, pose in enumerate(path.poses):
@@ -1004,7 +1133,8 @@ def _render_volume_video(
             if on_progress:
                 on_progress(path.num_frames, path.num_frames, "encode")
         total_render_sec = time.perf_counter() - start
-    key_frames["frame_last.png"] = frame
+    if not starship:
+        key_frames["frame_last.png"] = frame
     for filename, key_frame in key_frames.items():
         Image.fromarray(key_frame).save(out_dir / filename)
 
@@ -1032,4 +1162,6 @@ def _render_volume_video(
             backend=WgpuHdCloudRenderer.backend_name, adapter=adapter, gpu_render_readback_sec=sum(frame_times),
             sprite_count=0 if sprites is None else len(sprites.star_indices),
         )
+    elif isinstance(volume, GaussianNebulaCloud):
+        metrics.update(gaussian_count=volume.count, backend=WgpuGaussianRenderer.backend_name, adapter=adapter, gpu_render_readback_sec=sum(frame_times))
     return metrics

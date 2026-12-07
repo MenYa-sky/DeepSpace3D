@@ -12,7 +12,13 @@ from scipy.interpolate import BPoly
 from .contracts import CameraPath, CameraPose, default_camera_z, look_at
 
 
-CAMERA_TEMPLATES = ("elliptical", "push_in", "s_glide", "dual_focus", "breathe", "multi_focus", "turntable")
+CAMERA_TEMPLATES = (
+    "elliptical", "push_in", "s_glide", "dual_focus", "breathe", "multi_focus", "turntable", "starship_voyage",
+)
+STARSHIP_ORBIT_RANGE = (15, 60)
+STARSHIP_SWEEP_DEG = 35.0
+STARSHIP_APPROACH_END = 0.45
+STARSHIP_ORBIT_END = 0.85
 MAX_FOCUS_BOW = 0.65
 _CORNER_SIGNS = np.array(((-1, -1), (-1, 1), (1, -1), (1, 1)))
 _FOCUS_LIMIT = 0.55
@@ -113,7 +119,7 @@ def build_camera_template(
     margin: float = 0.02,
     ray_aligned_bounds: bool = False,
     photo_aspect: float | None = None,
-    sweep_deg: float = 360.0,
+    sweep_deg: float | None = None,
     pullback_scale: float | None = None,
     framing_scale: float = 1.0,
 ) -> CameraPath:
@@ -124,9 +130,16 @@ def build_camera_template(
         raise ValueError(f"Unknown camera template: {template!r}")
     if not 0.0 < framing_scale <= 1.0:
         raise ValueError("framing_scale must be in (0, 1]")
+    if template == "starship_voyage":
+        path = build_starship_voyage_path(
+            num_frames=num_frames, fps=fps, fov_y_deg=fov_y_deg, focus_xy=focus_xy,
+            sweep_deg=STARSHIP_SWEEP_DEG if sweep_deg is None else sweep_deg,
+        )
+        return _crop_camera_path(path, framing_scale)
     if template == "turntable":
         path = build_volume_turntable_path(
-            num_frames=num_frames, fps=fps, fov_y_deg=fov_y_deg, focus_xy=focus_xy, sweep_deg=sweep_deg,
+            num_frames=num_frames, fps=fps, fov_y_deg=fov_y_deg, focus_xy=focus_xy,
+            sweep_deg=360.0 if sweep_deg is None else sweep_deg,
             pullback_scale=1.08 - dolly_fraction if pullback_scale is None else pullback_scale,
         )
         return _crop_camera_path(path, framing_scale)
@@ -716,6 +729,67 @@ def build_interstellar_flythrough_path(
         up = view[0, :3] * math.sin(bank) + view[1, :3] * math.cos(bank)
         poses.append(CameraPose(eye, target, tuple(map(float, up)), fov_y_deg))
     poses.append(home)
+    return CameraPath(poses, fps)
+
+
+def build_starship_voyage_path(
+    num_frames: int = 360,
+    fps: int = 30,
+    fov_y_deg: float = 45.0,
+    focus_xy: tuple[float, float] = (0.0, 0.0),
+    sweep_deg: float = STARSHIP_SWEEP_DEG,
+    approach_z: float | None = None,
+    orbit_radius: float | None = None,
+    elevation_deg: float = 9.0,
+) -> CameraPath:
+    """Approach in depth, glide obliquely past a fixed focus, and coast out."""
+    if num_frames < 2 or fps < 1:
+        raise ValueError("At least two frames and positive FPS are required")
+    home_z = default_camera_z(fov_y_deg)
+    approach_z = 2.85 * home_z if approach_z is None else approach_z
+    orbit_radius = 0.72 * home_z if orbit_radius is None else orbit_radius
+    if len(focus_xy) != 2 or not all(map(math.isfinite, (*focus_xy, approach_z, orbit_radius, elevation_deg))):
+        raise ValueError("Focus, distances, and elevation must be finite")
+    if not STARSHIP_ORBIT_RANGE[0] <= sweep_deg <= STARSHIP_ORBIT_RANGE[1]:
+        raise ValueError("Starship sweep must be in [15, 60] degrees")
+    if not 0.0 < orbit_radius < approach_z or abs(elevation_deg) >= 65.0:
+        raise ValueError("Orbit radius must be below the approach distance and elevation within (-65, 65)")
+
+    entry, exit = STARSHIP_APPROACH_END, STARSHIP_ORBIT_END
+    turn_in, turn_out = 0.06, 1.0 - exit
+    elevation = math.radians(elevation_deg)
+
+    def ease(t: float) -> float:
+        return _quintic_ease(min(1.0, max(0.0, t)))
+
+    def turn_ramp(t: float) -> float:
+        # Integrate quintic angular speed so the eye keeps moving through both cuts.
+        return t**4 * (2.5 + t * (-3.0 + t))
+
+    turn_start = entry - turn_in / 2.0
+    entry_offset = turn_in * turn_ramp(0.5)
+    angular_speed = math.radians(sweep_deg) / (exit - entry - entry_offset)
+    yaw_bias = min(0.0, math.radians(60.0 - sweep_deg) - 0.5 * angular_speed * turn_out)
+    poses = []
+    for index in range(num_frames):
+        t = index / (num_frames - 1)
+        approach = ease(t / entry)
+        orbit = ease((t - entry) / (exit - entry))
+        coast = ease((t - exit) / (1.0 - exit))
+        radius = approach_z + (orbit_radius - approach_z) * approach + 0.18 * orbit_radius * coast
+        if t < turn_start + turn_in:
+            q = max(0.0, (t - turn_start) / turn_in)
+            yaw = angular_speed * (turn_in * turn_ramp(q) - entry_offset)
+            yaw -= math.radians(2.8) * (1.0 - approach)
+        elif t <= exit:
+            yaw = angular_speed * (t - entry - entry_offset)
+        else:
+            q = min(1.0, (t - exit) / turn_out)
+            yaw = math.radians(sweep_deg) + angular_speed * turn_out * (q - turn_ramp(q))
+        pitch = elevation * (0.12 * (1.0 - approach) + 0.72 * approach
+                             + 0.28 * math.sin(math.pi * orbit) - 0.12 * coast)
+        roll = math.radians(3.5) * math.sin(math.tau * orbit)
+        poses.append(_volume_orbit_pose(radius, yaw + yaw_bias, pitch, roll, fov_y_deg, focus_xy=focus_xy))
     return CameraPath(poses, fps)
 
 
