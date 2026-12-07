@@ -15,7 +15,7 @@ import wgpu
 from PIL import Image
 
 from ..contracts import CameraPose, StarField, default_camera_z, look_at, perspective
-from ..hd_cloud import HdNebulaCloud, _OVERSCAN, _VEIL_OFFSET, _to_optical
+from ..hd_cloud import HdNebulaCloud, _OVERSCAN, _to_optical
 from ..star_separation import StarSpriteAtlas
 from .wgpu_volume_renderer import WgpuVolumeRenderer
 
@@ -70,10 +70,10 @@ fn displaced(uv: vec2<f32>, z: f32) -> vec3<f32> {
 @vertex
 fn cloud_slice(@location(0) uv: vec2<f32>, @location(1) slice: vec3<f32>) -> SliceVertex {
     let surfaces = textureSampleLevel(geometry, smooth_sampler, uv, 0.0);
-    let layer = select(surfaces.xy, surfaces.zw, slice.z > 0.0);
+    let layer = select(surfaces.xy, surfaces.zw, slice.z == 1.0);
     let home = all(scene.eye == vec3<f32>(0.0, 0.0, scene.home_z));
-    let offset = select(0.0, scene.veil_offset, slice.z > 1.0);
-    let world = displaced(uv, select(layer.x + slice.x * layer.y + offset, 0.0, home));
+    let z = select(layer.x + slice.x * layer.y, surfaces.x + 0.5 * surfaces.y + scene.veil_offset, slice.z > 1.0);
+    let world = displaced(uv, select(z, 0.0, home));
     return SliceVertex(scene.view_proj * vec4<f32>(world, 1.0), uv, world, slice.y);
 }
 
@@ -83,10 +83,19 @@ fn grazing_weight(world: vec3<f32>) -> f32 {
     let home_ray = vec3<f32>(0.0, 0.0, scene.home_z) - world;
     let relative_angle = abs(dot(normal, normalize(view_ray)))
                        / max(1e-8, abs(dot(normal, normalize(home_ray))));
+    if (scene.floating_mode > 0.0) {
+        // Roll off light at a relief fold before its back face is culled.
+        return smoothstep(0.0, 0.18, relative_angle)
+             * mix(1.0, smoothstep(0.08, 0.52, relative_angle), scene.grazing);
+    }
     return mix(1.0, 0.12 + 0.88 * smoothstep(0.08, 0.62, relative_angle), scene.grazing);
 }
 
 const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+
+fn foreground_fade(view_depth: f32) -> f32 {
+    return smoothstep(scene.near_plane + 0.08, scene.near_plane + 0.55, view_depth);
+}
 
 fn hash_cell(cell: vec3<f32>) -> f32 {
     var h = fract(cell * vec3<f32>(0.1031, 0.1030, 0.0973));
@@ -128,7 +137,10 @@ fn filament_light(light: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn shade_main(slice: SliceVertex) -> @location(0) vec4<f32> {
-    let weight = slice.weight * grazing_weight(slice.world);
+    var weight = slice.weight * grazing_weight(slice.world);
+    if (scene.floating_mode > 0.0) {
+        weight *= smoothstep(scene.near_plane + 0.02, scene.near_plane + 0.28, 1.0 / slice.clip.w);
+    }
     let light = textureSampleLevel(underlay, smooth_sampler, slice.uv, 0.0).rgb;
     return vec4<f32>(filament_light(light, slice.world) * weight, weight);
 }
@@ -136,8 +148,20 @@ fn shade_main(slice: SliceVertex) -> @location(0) vec4<f32> {
 @fragment
 fn shade_front(slice: SliceVertex) -> @location(0) vec4<f32> {
     let layer = textureSampleLevel(foreground, smooth_sampler, slice.uv, 0.0);
-    let weight = slice.weight * grazing_weight(slice.world);
-    let coverage = 1.0 - exp(-layer.a * weight);
+    var weight = slice.weight * grazing_weight(slice.world);
+    var optical_depth = layer.a;
+    if (scene.floating_mode > 0.0) {
+        // Fragment position.w is the reciprocal of clip.w, i.e. view depth.
+        weight *= foreground_fade(1.0 / slice.clip.w);
+        if (scene.veil_offset > 0.0) {
+            // Near-black dust pixels represent the full home-ray column.
+            // Allow background scatter through that matte inside the foreground.
+            let dark = 1.0 - smoothstep(0.012, 0.06, dot(layer.rgb, LUMA));
+            let close = smoothstep(2.20, 3.50, scene.zoom_factor);
+            optical_depth = mix(layer.a, min(layer.a, 0.85), dark * close);
+        }
+    }
+    let coverage = 1.0 - exp(-optical_depth * weight);
     return vec4<f32>(filament_light(layer.rgb, slice.world) * coverage, coverage);
 }
 
@@ -228,15 +252,22 @@ fn stellar_transmission(world: vec3<f32>, uv: vec2<f32>) -> f32 {
     let body_uv = ray_uv(world, body_layer.x);
     let dust = textureSampleLevel(underlay, smooth_sampler, dust_uv, 0.0).a;
     let body = textureSampleLevel(underlay, smooth_sampler, body_uv, 0.0).rgb;
-    let dust_fraction = select(0.0, layer_fraction(world.z, scene.eye.z, dust_layer), inside(dust_uv));
+    var dust_fraction = select(0.0, layer_fraction(world.z, scene.eye.z, dust_layer), inside(dust_uv));
     let body_fraction = select(0.0, layer_fraction(world.z, scene.eye.z, body_layer), inside(body_uv));
+    if (scene.floating_mode > 0.0) {
+        let dust_view_depth = (scene.view_proj * vec4<f32>(displaced(dust_uv, dust_layer.x), 1.0)).w;
+        dust_fraction *= foreground_fade(dust_view_depth);
+    }
     var veil_depth = 0.0;
     if (scene.veil_offset > 0.0) {
-        let layer = dust_layer + vec2<f32>(scene.veil_offset, 0.0);
+        let guess = ray_uv(world, initial.x + 0.5 * initial.y + scene.veil_offset);
+        let base = textureSampleLevel(geometry, smooth_sampler, guess, 0.0).xy;
+        let layer = vec2<f32>(base.x + 0.5 * base.y + scene.veil_offset, 0.0);
         let veil_uv = ray_uv(world, layer.x);
         if (inside(veil_uv)) {
+            let veil_view_depth = (scene.view_proj * vec4<f32>(displaced(veil_uv, layer.x), 1.0)).w;
             veil_depth = textureSampleLevel(veil, smooth_sampler, veil_uv, 0.0).a
-                         * layer_fraction(world.z, scene.eye.z, layer);
+                         * layer_fraction(world.z, scene.eye.z, layer) * foreground_fade(veil_view_depth);
         }
     }
     return exp(-dust * dust_fraction - body_optical_depth(body) * body_fraction - veil_depth);
@@ -295,7 +326,11 @@ fn star_quad(
     let photo = origin.x < scene.photo_star_count;
     let quad = billboard(center, radius, corner, scene.floating_mode > 0.0 && !photo);
     let source = home_uv(center + vec3<f32>(radius * corner, 0.0));
-    let fade = quad.fade * photo_emergence(origin, max(peak.r, max(peak.g, peak.b)));
+    var fade = quad.fade * photo_emergence(origin, max(peak.r, max(peak.g, peak.b)));
+    if (scene.floating_mode > 0.0 && !photo && origin.y == 0.0 && center.z >= 1.0) {
+        // The inner flight shell reaches full flux on approach without crowding launch.
+        fade *= mix(1.0, 0.53, smoothstep(1.4, 2.75, length(scene.eye) / scene.home_z));
+    }
     return StarVertex(quad.clip, corner, quad.world, peak, source, center.z, fade, select(0.0, 1.0, photo));
 }
 
@@ -366,7 +401,7 @@ fn neighbor_luma(pixel: vec2<i32>, center: f32) -> f32 {
     let last = vec2<i32>(textureDimensions(optical_image)) - vec2<i32>(1);
     let sample = textureLoad(optical_image, clamp(pixel, vec2<i32>(0), last), 0);
     if (sample.a < 0.035) { return center; }
-    return dot(sample.rgb / sample.a, LUMA);
+    return dot(sample.rgb / select(sample.a, max(1.0, sample.a), scene.floating_mode > 0.0), LUMA);
 }
 
 @fragment
@@ -382,12 +417,16 @@ fn resolve(pixel: Fullscreen) -> @location(0) vec4<f32> {
         let edge = textureSampleLevel(underlay, smooth_sampler, uv, 0.0).rgb;
         light = mix(edge, light, smoothstep(0.0, 0.035, sample.a));
     }
-    let strength = scene.closeup_sharpen * smoothstep(1.05, 2.20, scene.zoom_factor);
+    var strength = scene.closeup_sharpen * smoothstep(1.05, 2.20, scene.zoom_factor);
+    if (scene.floating_mode > 0.0) {
+        // Recover local photographic contrast at the greater dive magnification.
+        strength += 0.42 * smoothstep(1.30, 2.15, scene.zoom_factor);
+    }
     if (strength > 0.0 && sample.a >= 0.035) {
         let center = dot(light, LUMA);
         let mask = smoothstep(0.03, 0.12, dot(1.0 - exp(-light), LUMA));
         let coord = vec2<i32>(pixel.clip.xy);
-        let dx = vec2<i32>(2, 0);
+        let dx = vec2<i32>(select(2, 4, scene.floating_mode > 0.0), 0);
         let dy = dx.yx;
         let blur = 0.25 * (neighbor_luma(coord-dx, center) + neighbor_luma(coord+dx, center)
                          + neighbor_luma(coord-dy, center) + neighbor_luma(coord+dy, center));
@@ -686,7 +725,7 @@ class WgpuHdCloudRenderer:
         self._underlay = underlay
         self._main_group, self._front_group, self._star_group = main_group, front_group, star_group
         self._veil_group = veil_group
-        self._veil_offset = _VEIL_OFFSET * cloud.config.cloud_thickness if has_veil else 0.0
+        self._veil_offset = cloud.veil_offset
         self._resolve_group = resolve_group
         self._mesh_buffers = vertex_buffer, index_buffer, slice_buffer
         self._layer_faces = (main_faces, front_faces)

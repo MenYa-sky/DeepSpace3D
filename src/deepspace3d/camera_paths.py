@@ -741,19 +741,22 @@ def build_starship_voyage_path(
     approach_z: float | None = None,
     orbit_radius: float | None = None,
     elevation_deg: float = 9.0,
+    penetration_depth: float = 0.0,
 ) -> CameraPath:
-    """Approach in depth, glide obliquely past a fixed focus, and coast out."""
+    """Dive toward the subject, graze one flank, and coast past the core."""
     if num_frames < 2 or fps < 1:
         raise ValueError("At least two frames and positive FPS are required")
     home_z = default_camera_z(fov_y_deg)
     approach_z = 2.85 * home_z if approach_z is None else approach_z
-    orbit_radius = 0.72 * home_z if orbit_radius is None else orbit_radius
+    orbit_radius = 0.50 * home_z if orbit_radius is None else orbit_radius
     if len(focus_xy) != 2 or not all(map(math.isfinite, (*focus_xy, approach_z, orbit_radius, elevation_deg))):
         raise ValueError("Focus, distances, and elevation must be finite")
     if not STARSHIP_ORBIT_RANGE[0] <= sweep_deg <= STARSHIP_ORBIT_RANGE[1]:
         raise ValueError("Starship sweep must be in [15, 60] degrees")
     if not 0.0 < orbit_radius < approach_z or abs(elevation_deg) >= 65.0:
         raise ValueError("Orbit radius must be below the approach distance and elevation within (-65, 65)")
+    if not 0.0 <= penetration_depth < orbit_radius:
+        raise ValueError("Penetration depth must be nonnegative and below the orbit radius")
 
     entry, exit = STARSHIP_APPROACH_END, STARSHIP_ORBIT_END
     turn_in, turn_out = 0.06, 1.0 - exit
@@ -770,13 +773,19 @@ def build_starship_voyage_path(
     entry_offset = turn_in * turn_ramp(0.5)
     angular_speed = math.radians(sweep_deg) / (exit - entry - entry_offset)
     yaw_bias = min(0.0, math.radians(60.0 - sweep_deg) - 0.5 * angular_speed * turn_out)
+    launch_fov, dive_fov, peak_fov, coast_fov = (
+        min(74.999, max(20.001, scale * fov_y_deg)) for scale in (0.94, 1.10, 1.12, 1.04)
+    )
+    middle = (entry + exit) / 2.0
     poses = []
     for index in range(num_frames):
         t = index / (num_frames - 1)
         approach = ease(t / entry)
         orbit = ease((t - entry) / (exit - entry))
         coast = ease((t - exit) / (1.0 - exit))
-        radius = approach_z + (orbit_radius - approach_z) * approach + 0.18 * orbit_radius * coast
+        graze = math.sin(math.pi * orbit) if 0.0 < orbit < 1.0 else 0.0
+        bank = 2.0 * graze * math.cos(math.pi * orbit)
+        radius = approach_z + (orbit_radius - approach_z) * approach + 0.35 * orbit_radius * coast
         if t < turn_start + turn_in:
             q = max(0.0, (t - turn_start) / turn_in)
             yaw = angular_speed * (turn_in * turn_ramp(q) - entry_offset)
@@ -787,9 +796,17 @@ def build_starship_voyage_path(
             q = min(1.0, (t - exit) / turn_out)
             yaw = math.radians(sweep_deg) + angular_speed * turn_out * (q - turn_ramp(q))
         pitch = elevation * (0.12 * (1.0 - approach) + 0.72 * approach
-                             + 0.28 * math.sin(math.pi * orbit) - 0.12 * coast)
-        roll = math.radians(3.5) * math.sin(math.tau * orbit)
-        poses.append(_volume_orbit_pose(radius, yaw + yaw_bias, pitch, roll, fov_y_deg, focus_xy=focus_xy))
+                             + 0.28 * graze - 0.12 * coast)
+        fov = (launch_fov + (dive_fov - launch_fov) * approach + (peak_fov - dive_fov) * graze
+               + (coast_fov - dive_fov) * ease((t - middle) / (1.0 - middle)))
+        target_xy = (focus_xy[0] + 0.14 * graze, focus_xy[1] + 0.06 * bank)
+        pose = _volume_orbit_pose(radius, yaw + yaw_bias, pitch, math.radians(4.5) * bank, fov, focus_xy=target_xy)
+        if penetration_depth:
+            # Carry the whole orbit backward through the veil after grazing the flank.
+            descent = _ease_between(t, middle, exit)
+            z = -penetration_depth * (descent - coast)
+            pose = replace(pose, eye=(*pose.eye[:2], pose.eye[2] + z), target=(*target_xy, z))
+        poses.append(pose)
     return CameraPath(poses, fps)
 
 

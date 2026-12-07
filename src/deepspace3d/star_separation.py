@@ -851,12 +851,26 @@ def augment_starship_corridor_starfield(
 def _optical_voyage_stars(stars, aspect, home_z, z_max, corridor_count, ambient_count, rng,
                           sources, center, fov, sky_to_image) -> StarField:
     launch_z = 2.85 * home_z
+    # Fit the measured and estimated depths to the flyby in one monotonic map.
+    # Moving along home rays preserves the photograph's angular PSF and position.
+    photo_z = stars.positions[:, 2]
+    limits = np.where(photo_z >= 0.0, min(1.10, 0.72 * home_z), 1.45)
+    depth = limits * np.tanh(1.25 * photo_z / limits)
+    ray_scale = (home_z - depth) / np.maximum(0.05, home_z - photo_z)
+    stars = replace(stars, positions=np.column_stack((stars.positions[:, :2] * ray_scale[:, None], depth)).astype("f"),
+                    radii=(stars.radii * ray_scale).astype("f"))
+
     z = rng.uniform(1.0, z_max, corridor_count)
     phi = rng.uniform(0.0, math.tau, corridor_count)
     outer = (2.5 + 0.20 * z) * max(1.0, aspect**0.35)
-    radial = np.sqrt(rng.uniform(0.35**2, outer**2))
-    close = corridor_count // 10
-    radial[:close] = np.sqrt(rng.uniform(0.35**2, 1.60**2, close))
+    close_max = min(5.8, z_max)
+    in_flight_span = (z >= 1.15) & (z <= close_max)
+    inner = np.where(in_flight_span, 1.85, 0.32)
+    radial = np.sqrt(rng.uniform(inner**2, outer**2))
+    close = round(0.35 * corridor_count) if close_max >= 1.15 else 0
+    if close:
+        z[:close] = rng.uniform(1.15, close_max, close)
+        radial[:close] = np.sqrt(rng.uniform(0.32**2, 1.85**2, close))
     corridor = np.column_stack((radial * np.cos(phi), radial * np.sin(phi), z))
     direction = rng.normal(size=(ambient_count, 3))
     direction /= np.linalg.norm(direction, axis=1, keepdims=True)

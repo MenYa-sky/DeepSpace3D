@@ -99,25 +99,26 @@ def test_three_act_path_approaches_then_orbits_with_continuous_motion(sweep):
     focus = (0.12, -0.08)
     path = build_starship_voyage_path(focus_xy=focus, sweep_deg=sweep)
     assert path.num_frames == 360 and path.fps == 30
-    assert all(pose.target == (*focus, 0.0) for pose in path.poses)
-    offset = np.array([pose.eye for pose in path.poses]) - (*focus, 0.0)
+    assert path.poses[0].target == path.poses[-1].target == (*focus, 0.0)
+    eyes = np.array([pose.eye for pose in path.poses])
+    offset = eyes - [pose.target for pose in path.poses]
     radius = np.linalg.norm(offset, axis=1)
     t = np.linspace(0.0, 1.0, len(offset))
     approach = t <= STARSHIP_APPROACH_END
     np.testing.assert_array_less(np.diff(radius[approach]), 0.0)
     np.testing.assert_allclose(radius[(t >= STARSHIP_APPROACH_END) & (t <= STARSHIP_ORBIT_END)],
-                               0.72 * pipeline.default_camera_z())
+                               0.50 * pipeline.default_camera_z())
     yaw = np.unwrap(np.arctan2(offset[:, 0], offset[:, 2]))
     angles = np.interp([STARSHIP_APPROACH_END, STARSHIP_ORBIT_END], t, np.rad2deg(yaw))
     assert angles[1] - angles[0] == pytest.approx(sweep, abs=0.03)
     assert np.min(np.diff(yaw)) >= -1e-12
     assert yaw[-1] > np.deg2rad(angles[1]) and radius[-1] > radius[-2]
     assert np.linalg.norm(offset[-1] - offset[0]) > 5
-    assert np.max(np.linalg.norm(np.diff(offset, axis=0), axis=1)) < 0.08
-    assert np.max(np.linalg.norm(np.diff(offset, n=3, axis=0), axis=1)) < 0.001
+    assert np.max(np.linalg.norm(np.diff(eyes, axis=0), axis=1)) < 0.08
+    assert np.max(np.linalg.norm(np.diff(eyes, n=3, axis=0), axis=1)) < 0.001
     right = np.column_stack((np.cos(yaw), np.zeros(len(yaw)), -np.sin(yaw)))
     bank = np.rad2deg(np.arcsin(np.sum(right * [pose.up for pose in path.poses], axis=1)))
-    assert np.max(np.abs(bank)) <= 3.5
+    assert np.max(np.abs(bank)) == pytest.approx(4.5, abs=0.01)
 
 
 def test_starship_template_uses_35_degrees_and_export_defers_to_the_target():
@@ -166,7 +167,7 @@ def test_hd_scene_lazily_reuses_voyage_assets_for_preview_and_project(tmp_path, 
         far, near = [renderer.render_frame(path.poses[i], quality) for i in (0, path.num_frames // 2)]
     assert np.count_nonzero(near > 55) > np.count_nonzero(far > 55)
     assert len(built) == 1 and built[0].floating_sky_cut and built[0].veil_strength == 0
-    assert voyage.sprites is prepared.sprites
+    assert voyage.sprites.atlas_rgb is prepared.sprites.atlas_rgb
     assert prepared.engine == "hd_cloud"
     state = ProjectState(replace(settings, volume_mode="galaxy_disk"), cfg)
     project = save_project(tmp_path / "voyage.ds3d.json", state)
@@ -205,7 +206,7 @@ def test_offscreen_workbench_switches_mode_and_renders_current_frame(hd_scene, t
             QTest.qWait(20)
         assert window._job is None
         frame, pose = window._camera_preview
-        assert pose.eye[0] - pose.target[0] > 0.6
+        assert pose.eye[0] - pose.target[0] > 0.5
         assert frame.max() > 60
         assert scene._starship_scene.volume.config.floating_sky_cut
         assert window.scene.engine == "hd_cloud"

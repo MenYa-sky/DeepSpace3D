@@ -200,8 +200,12 @@ class PreparedVolumeScene:
         target = self.resolved_target_type
         depth = self.depth_config or NebulaDepthConfig(preset=TARGET_PROFILES[target].depth_preset)
         hd = self.hd_config or HdCloudConfig(fov_y_deg=fov, seed=self.stars.seed)
-        depth = replace(depth, cavity_mode=depth.cavity_mode or target == "emission")
-        hd = replace(hd, floating_sky_cut=True, veil_strength=0.0 if target == "galaxy" else 0.42)
+        galaxy = target == "galaxy"
+        depth_range = max(depth.depth_range, hd.depth_range, 1.05 if galaxy else 1.18)
+        depth = replace(depth, depth_range=depth_range, cavity_mode=depth.cavity_mode or target == "emission",
+                        floating_sky_cut=True)
+        hd = replace(hd, depth_range=depth_range, cloud_thickness=max(hd.cloud_thickness, 0.30 if galaxy else 0.36),
+                     floating_sky_cut=True, veil_strength=0.0 if galaxy else 0.62)
         rgb, star_xy = self.starless_working, self.star_peak_xy
         depth_input, thickness_input = self.depth_input, self.thickness_input
         if working_edge is not None:
@@ -233,7 +237,13 @@ class PreparedVolumeScene:
         )
         check_cancelled(cancel_event)
         catalog_count = int(np.count_nonzero(stars.source_codes[self.stars.count:]))
-        return replace(self, volume=volume, stars=stars, _native_photometry=False, photo_star_count=self.stars.count,
+        sprites = self.sprites
+        if sprites is not None:
+            indices = sprites.star_indices
+            scale = stars.radii[indices] / self.stars.radii[indices]
+            sprites = replace(sprites, positions=stars.positions[indices], half_sizes=sprites.half_sizes * scale)
+        return replace(self, volume=volume, stars=stars, sprites=sprites, _native_photometry=False,
+                       photo_star_count=self.stars.count,
                        depth_config=depth, hd_config=hd,
                        widefield_catalog_count=catalog_count,
                        build_volume_sec=time.perf_counter() - start)
@@ -759,9 +769,11 @@ def _build_camera_path(
     common = dict(num_frames=count, fps=cam_cfg.fps, fov_y_deg=volume.fov_y_deg, focus_xy=focus)
     _, framing_scale = _crop_fractions(scene.aspect, aspect)
     if cam_cfg.camera_mode == "starship_voyage":
+        galaxy = scene.resolved_target_type == "galaxy"
         path = build_starship_voyage_path(
             **common, sweep_deg=_camera_orbit_deg(scene, cam_cfg),
-            elevation_deg=14.0 if scene.resolved_target_type == "galaxy" else 9.0,
+            elevation_deg=14.0 if galaxy else 9.0,
+            penetration_depth=0.0 if galaxy else 0.19 * default_camera_z(volume.fov_y_deg),
         )
         path = _crop_camera_path(path, framing_scale)
     elif cam_cfg.camera_mode == "turntable" and scene.engine == "hd_cloud":
@@ -1213,7 +1225,7 @@ def _render_volume_video(
     peak = path.num_frames // 2
     key_indices = {0, path.num_frames // 4, peak, 3 * path.num_frames // 4}
     if starship:
-        key_indices = {round(index / 359 * (path.num_frames - 1)) for index in (0, 160, 270, 359)}
+        key_indices = {round(index / 359 * (path.num_frames - 1)) for index in (0, 140, 240, 359)}
     key_frames: dict[str, np.ndarray] = {}
     video_path = out_dir / f"{sample_name}_flythrough.mp4"
     last_luma: np.ndarray | None = None
