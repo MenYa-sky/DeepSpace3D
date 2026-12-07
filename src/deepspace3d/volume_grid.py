@@ -9,9 +9,10 @@ import cv2
 import numpy as np
 
 from .contracts import default_camera_z
-from .nebula_depth import estimate_nebula_depth_and_thickness
+from .nebula_depth import _weighted_ellipse, estimate_nebula_depth_and_thickness
 
 _LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+VOLUME_MODES = ("auto", "field", "pillar", "shell", "galaxy_disk")
 
 
 @dataclass(frozen=True)
@@ -23,9 +24,10 @@ class VolumeGridConfig:
     fov_y_deg: float = 45.0
     mode: str = "auto"
     edge_feather: float = 0.0
+    floating_sky_cut: bool = False
 
     def __post_init__(self) -> None:
-        if self.mode not in ("auto", "field", "shell", "pillar"):
+        if self.mode not in VOLUME_MODES:
             raise ValueError(f"Unknown volume mode: {self.mode!r}")
         if self.grid_long_edge < 2 or self.depth_slices < 2:
             raise ValueError("Grid long edge and depth slices must be at least 2")
@@ -245,12 +247,15 @@ def _to_world(
                 grid[layer, :, :, channel] = plane * support
 
 
-def _feather_world_edges(emission: np.ndarray, absorption: np.ndarray, fraction: float) -> None:
+def _feather_world_edges(
+    emission: np.ndarray, absorption: np.ndarray, fraction: float, *, zero_faces: bool = False,
+) -> None:
     # Evaluate a smoothstep over a fraction of each axis measured from the
     # nearest box face. The separable ramps leave the interior at weight 1.
     for axis, size in enumerate(emission.shape[:3]):
         cells = np.arange(size, dtype=np.float64)
-        distance = (np.minimum(cells, size - 1 - cells) + 0.5) / size
+        edge_offset = 0.0 if zero_faces and size >= 4 else 0.5
+        distance = (np.minimum(cells, size - 1 - cells) + edge_offset) / size
         t = np.minimum(distance, fraction) / fraction
         weights = (t * t * (3.0 - 2.0 * t)).astype(np.float32)
         shape = [1, 1, 1, 1]
@@ -297,6 +302,103 @@ def _as_starless(starless: np.ndarray) -> np.ndarray:
     return rgb
 
 
+def _smoothstep(t: np.ndarray) -> np.ndarray:
+    t = np.clip(t, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _floating_signal(linear: np.ndarray, feather: float) -> tuple[np.ndarray, np.ndarray]:
+    """Estimate the dark sky from the rim and retain coherent diffuse signal."""
+    ny, nx = linear.shape[:2]
+    x = _centered_axis(nx, 1.0)[None, :]
+    y = _centered_axis(ny, 1.0)[:, None]
+    rim = linear[np.maximum(np.abs(x), np.abs(y)) > 0.84]
+    if not len(rim):
+        rim = linear.reshape(-1, 3)
+    sky = np.percentile(rim, 32, axis=0).astype(np.float32)
+    rim_luma = rim @ _LUMA
+    noise = max(0.0015, float(np.percentile(rim_luma, 55) - np.percentile(rim_luma, 25)))
+    excess = np.maximum(linear - sky, 0.0)
+    smooth = _gaussian(excess @ _LUMA, max(0.7, 0.016 * min(nx, ny)))
+    signal = _smoothstep((smooth - 0.65 * noise) / (2.3 * noise))
+    radius = (x**4 + y**4)**0.25
+    support = signal * _smoothstep((1.0 - radius) / feather)
+    return excess * support[..., None], support
+
+
+def _world_volume(
+    emission: np.ndarray, absorption: np.ndarray, *, aspect: float, half_y: float,
+    half_z: float, cfg: VolumeGridConfig, mode: str, feather: float,
+) -> NebulaVolume:
+    _feather_world_edges(emission, absorption, feather, zero_faces=True)
+    half_x = aspect * half_y
+    # These profiles are built in world XY; only the image's row order needs reversing.
+    return NebulaVolume(
+        np.ascontiguousarray(emission[:, ::-1]), np.ascontiguousarray(absorption[:, ::-1]),
+        (-half_x, -half_y, -half_z), (half_x, half_y, half_z),
+        np.zeros(3, dtype=np.float32), np.ones((1, 1), dtype=np.float32),
+        aspect, cfg.fov_y_deg, cfg.seed, mode,
+    )
+
+
+def _warp_floating_cloud(emission: np.ndarray, absorption: np.ndarray) -> None:
+    """Bend the filaments in world space so the cloud has no straight extrusion axis."""
+    nz, ny, nx, _ = emission.shape
+    rows, cols = np.indices((ny, nx), dtype=np.float32)
+    x, y = _centered_axis(nx, 1.0)[None, :], _centered_axis(ny, 1.0)[:, None]
+    for layer, z in enumerate(_centered_axis(nz, 1.0)):
+        shift_x = z * (0.10 + 0.18 * y) + 0.08 * np.sin(3.6 * z) * (1.0 - x*x)
+        shift_y = z * (0.32 + 0.22 * x) + 0.13 * np.sin(4.0 * z + 2.5 * x) * abs(z)
+        u = cols - shift_x * (ny / 2)
+        v = rows - shift_y * (ny / 2)
+        for grid in (emission, absorption):
+            grid[layer] = cv2.remap(grid[layer], u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+
+
+def _build_galaxy_disk(
+    coarse: np.ndarray, aspect: float, cfg: VolumeGridConfig, feather: float,
+) -> NebulaVolume:
+    luma = coarse @ _LUMA
+    ny, nx = luma.shape
+    medium = _gaussian(luma, max(0.75, min(nx, ny) * 0.012))
+    floor, peak = np.percentile(medium, (30, 99.7))
+    signal = np.clip((medium - floor) / max(peak - floor, 1e-6), 0.0, 1.0)
+    weights = np.maximum(signal - 0.05, 0.0)**1.25
+    weights += np.float32(1e-9)  # Keep the moments defined for an empty photograph.
+    (cx, cy), variances, axes = _weighted_ellipse(weights)
+    minor_sigma, major_sigma = np.sqrt(np.maximum(variances, 1e-6))
+    cos_i = float(np.clip(minor_sigma / major_sigma, 0.25, 0.92))
+    sin_i = math.sqrt(1.0 - cos_i**2)
+    minor_axis = axes[:, 0] * (1.0 if axes[1, 0] >= 0.0 else -1.0)
+    pixel_scale = 2.0 / ny
+    x = (np.arange(nx, dtype=np.float32)[None, :] - np.float32(cx)) * pixel_scale
+    y = (np.arange(ny, dtype=np.float32)[:, None] - np.float32(cy)) * pixel_scale
+    minor_coord = x * np.float32(minor_axis[0]) + y * np.float32(minor_axis[1])
+    disk_tilt = 1.25 * cfg.thickness_scale
+    disk_z = disk_tilt * sin_i * minor_coord
+    core_sigma = float(np.clip(0.36 * major_sigma * pixel_scale, 0.105, 0.24))
+    half_z = max(0.78, 1.24 * float(np.max(np.abs(disk_z[signal > 0.02]), initial=0.0)) + 0.14)
+    z = _centered_axis(cfg.depth_slices, half_z)[:, None, None]
+    step = 2.0 * half_z / cfg.depth_slices
+    disk_sigma = np.maximum(1.25 * step, 0.032 + 0.022 * (1.0 - np.sqrt(signal)))
+    disk = np.exp(-0.5 * ((z - disk_z) / disk_sigma)**2)
+    disk /= np.maximum(disk.sum(axis=0) * step, 1e-8)
+    # A spherical Gaussian component replaces part of the light at the nucleus.
+    core = np.exp(-0.5 * (z / core_sigma)**2)
+    core /= core.sum() * step
+    bulge_fraction = 0.73 * np.exp(-0.5 * (x*x + y*y) / core_sigma**2)
+    emission = (disk * (1.0 - bulge_fraction) + core * bulge_fraction)[..., None] * coarse
+    deficit = np.maximum(medium - luma, 0.0) / (0.012 + medium)
+    tau = (0.025 + 0.19 * deficit) * np.sqrt(signal)
+    near_dust = np.exp(-0.5 * ((z - disk_z - 0.042) / disk_sigma)**2)
+    near_dust /= np.maximum(near_dust.sum(axis=0) * step, 1e-8)
+    absorption = (near_dust * tau)[..., None] * np.array([0.85, 1.0, 1.2], dtype=np.float32)
+    return _world_volume(
+        emission, absorption, aspect=aspect, half_y=1.0, half_z=half_z,
+        cfg=cfg, mode="galaxy_disk", feather=feather,
+    )
+
+
 def build_nebula_volume(starless: np.ndarray, config: VolumeGridConfig | None = None) -> NebulaVolume:
     """Lift a starless sRGB photograph into a finite, home-view-calibrated volume."""
     from scipy import ndimage as ndi
@@ -308,6 +410,11 @@ def build_nebula_volume(starless: np.ndarray, config: VolumeGridConfig | None = 
     camera_z = default_camera_z(cfg.fov_y_deg)
     linear = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055)**2.4)
     coarse = _resize(linear, cfg.grid_long_edge)
+    feather = max(0.22, cfg.edge_feather) if cfg.floating_sky_cut else cfg.edge_feather
+    if cfg.floating_sky_cut:
+        coarse, support = _floating_signal(coarse, feather)
+    if mode == "galaxy_disk":
+        return _build_galaxy_disk(coarse, aspect, cfg, max(0.10, feather))
     luma = coarse @ _LUMA
     ny, nx = luma.shape
     nz = cfg.depth_slices
@@ -324,6 +431,9 @@ def build_nebula_volume(starless: np.ndarray, config: VolumeGridConfig | None = 
         tau *= 1.0 + 1.2 * pillar[..., None]
     # Keep the transmitted pedestal below the target even in the deepest lanes.
     np.maximum(tau, np.log((background + 1e-8) / (coarse + 1e-8)), out=tau)
+    if cfg.floating_sky_cut:
+        background.fill(0.0)
+        tau *= support[..., None]
 
     low, high = map(float, np.percentile(luma, (10, 95)))
     brightness = np.clip((luma - low) / max(high - low, 0.012), 0.0, 1.0)
@@ -331,6 +441,8 @@ def build_nebula_volume(starless: np.ndarray, config: VolumeGridConfig | None = 
     width = ndi.distance_transform_edt(np.pad(footprint, 1))[1:-1, 1:-1]
     width = np.clip(width * (2.0 / ny), 0.0, 1.0).astype(np.float32)
     broad_half_depth = (0.16 + 0.43 * width) * (0.78 + 0.22 * np.sqrt(brightness))
+    if cfg.floating_sky_cut:
+        broad_half_depth *= 1.35
     half_z = min(1.15 * cfg.thickness_scale, 0.46 * camera_z)
     z = _centered_axis(nz, half_z)
     zz = z[:, None, None] / half_z
@@ -346,8 +458,18 @@ def build_nebula_volume(starless: np.ndarray, config: VolumeGridConfig | None = 
         dust_center = 0.20 + 0.12 * pillar
         dust_width = 0.13 + 0.30 * pillar
 
-    filaments, turbulence, chroma = _filament_fields(ndi, (nz, ny, nx), cfg.seed)
+    shape = (nz, ny, nx)
+    if cfg.floating_sky_cut and max(shape) > 168:
+        coarse_shape = tuple(max(2, round(n * 168 / max(shape))) if n > 1 else 1 for n in shape)
+        factors = tuple(n / m for n, m in zip(shape, coarse_shape))
+        filaments, turbulence, chroma = (
+            ndi.zoom(field, factors, order=1) for field in _filament_fields(ndi, coarse_shape, cfg.seed)
+        )
+    else:
+        filaments, turbulence, chroma = _filament_fields(ndi, shape, cfg.seed)
     offset = zz - center - 0.065 * turbulence
+    if cfg.floating_sky_cut:
+        offset -= 0.13 * filaments + 0.16 * chroma
     envelope = np.exp(-0.5 * (offset / (0.55 * broad_half_depth))**2)
     if mode == "shell":
         xx = _centered_axis(nx, 1.0)[None, :]
@@ -394,6 +516,12 @@ def build_nebula_volume(starless: np.ndarray, config: VolumeGridConfig | None = 
         unit_flux = np.sum(profile * weight, axis=0)
         emission[..., channel] = profile * (target / np.maximum(unit_flux, 1e-8))
 
+    if cfg.floating_sky_cut:
+        _warp_floating_cloud(emission, absorption)
+        return _world_volume(
+            emission, absorption, aspect=aspect, half_y=1.0, half_z=half_z,
+            cfg=cfg, mode=mode, feather=feather,
+        )
     box_scale = 1.0 + half_z / camera_z + 0.065
     half_x, half_y = aspect * box_scale, box_scale
     _to_world(ndi, emission, absorption, z, aspect, camera_z, half_x, half_y)

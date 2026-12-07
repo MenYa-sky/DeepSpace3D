@@ -14,6 +14,7 @@ from .camera_paths import CAMERA_TEMPLATES
 from .nebula_depth import LocalEdit
 from .presets import PostProcessConfig
 from .video_export import resolve_output_dimensions
+from .volume_grid import VOLUME_MODES
 
 if TYPE_CHECKING:
     from .pipeline import CameraExportConfig, VolumeSceneConfig
@@ -119,7 +120,7 @@ def load_project(path: str | Path) -> ProjectState:
 
 def _validate_settings(state: ProjectState) -> None:
     scene, camera = state.scene_config, state.camera_config
-    if scene.engine not in ("hd_cloud", "volume_r5") or scene.volume_mode not in ("auto", "field", "pillar", "shell"):
+    if scene.engine not in ("hd_cloud", "volume_r5") or scene.volume_mode not in VOLUME_MODES:
         raise ValueError("Unknown reconstruction engine or volume mode")
     if camera.camera_mode not in (*CAMERA_TEMPLATES, "cinematic", "interstellar"):
         raise ValueError("Unknown camera mode")

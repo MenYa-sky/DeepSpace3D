@@ -611,6 +611,54 @@ def augment_surrounding_starfield(
     )
 
 
+def augment_starship_corridor_starfield(
+    stars: StarField, *, aspect: float, fov_y_deg: float = 45.0, corridor_z_max: float = 9.0,
+    corridor_count: int = 3200, ambient_count: int = 4500, seed: int = 42,
+) -> StarField:
+    """Add world-space corridor stars and an isotropic sky using photographic colors."""
+    if not 0.0 < aspect < math.inf or not 0.8 <= corridor_z_max < math.inf:
+        raise ValueError("Aspect must be positive and corridor_z_max must be at least 0.8")
+    if any(not isinstance(count, (int, np.integer)) or count < 0 for count in (corridor_count, ambient_count)):
+        raise ValueError("Star counts must be nonnegative integers")
+    home_z = default_camera_z(fov_y_deg)
+    rng = np.random.default_rng(seed)
+    z = rng.uniform(0.8, corridor_z_max, corridor_count)
+    phi = rng.uniform(0.0, math.tau, corridor_count)
+    # Sample by area and widen the outer corridor toward the deep-space end.
+    outer = (2.0 + 0.26 * z) * max(1.0, aspect**0.35)
+    radial = np.sqrt(rng.uniform(0.22**2, outer**2))
+    corridor = np.column_stack((radial * np.cos(phi), radial * np.sin(phi), z))
+    direction = rng.normal(size=(ambient_count, 3))
+    direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+    distance = rng.uniform(5.5, 16.0, ambient_count)
+    ambient = direction * distance[:, None]
+
+    count = corridor_count + ambient_count
+    if stars.count:
+        donors = rng.integers(stars.count, size=count)
+        colors = stars.colors[donors]
+        intensity = stars.intensities[donors]
+        angular = stars.radii[donors] / np.maximum(home_z - stars.positions[donors, 2], 0.05)
+        angular = np.clip(angular, 0.0015, 0.005)
+    else:
+        colors = rng.uniform(0.68, 1.0, (count, 3))
+        intensity = rng.uniform(0.10, 0.55, count)
+        angular = rng.uniform(0.0015, 0.005, count)
+    corridor_radii = np.clip(2.25 * angular[:corridor_count], 0.0035, 0.010)
+    ambient_radii = angular[corridor_count:] * distance
+    brightness = np.clip(0.15 + 0.72 * intensity, 0.20, 0.58)
+    brightness[corridor_count:] *= 0.83
+    return StarField(
+        positions=np.concatenate((stars.positions, corridor, ambient), dtype=np.float32),
+        colors=np.concatenate((stars.colors, colors), dtype=np.float32),
+        radii=np.concatenate((np.minimum(stars.radii, 0.024), corridor_radii, ambient_radii), dtype=np.float32),
+        intensities=np.concatenate((np.minimum(stars.intensities, 0.75), brightness), dtype=np.float32),
+        confidences=np.concatenate((stars.confidences, np.zeros(count, dtype=np.float32))),
+        source_codes=np.concatenate((stars.source_codes, np.full(count, ESTIMATED_DEPTH_SOURCE, dtype=np.uint8))),
+        seed=stars.seed,
+    )
+
+
 def _unblended_centers(
     photo: np.ndarray, stellar: np.ndarray, xy: np.ndarray, widths: np.ndarray,
 ) -> np.ndarray:

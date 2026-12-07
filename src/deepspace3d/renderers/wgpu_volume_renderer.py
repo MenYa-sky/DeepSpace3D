@@ -33,6 +33,8 @@ struct Uniforms {
     resolution: vec2<f32>,
     exposure: f32,
     steps: u32,
+    star_angular_limit: f32,
+    highlight_knee: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -236,7 +238,10 @@ fn star_quad(
         return StarVertex(vec4<f32>(2.0, 2.0, 0.0, 1.0), corner, peak_srgb, vec3<f32>(0.0));
     }
     // Bound the angular footprint and fade the star before it crosses the lens.
-    let size = radius * min(1.0, depth / 0.35);
+    var size = radius * min(1.0, depth / 0.35);
+    if (u.star_angular_limit > 0.0) {
+        size = min(size, depth * u.star_angular_limit);
+    }
     let fade = smoothstep(u.near_plane, max(u.near_plane + 0.05, 0.35), depth);
     let clip = u.proj * vec4<f32>(center.xy + corner * size, center.zw);
     return StarVertex(clip, corner, peak_srgb, star_transmittance(position) * fade);
@@ -259,15 +264,21 @@ fn shade_star(star: StarVertex) -> @location(0) vec4<f32> {
 
 @fragment
 fn resolve(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
-    let rgb = clamp(textureLoad(hdr, vec2<i32>(pixel.xy), 0).rgb * u.exposure,
-                    vec3<f32>(0.0), vec3<f32>(1.0));
+    var linear = textureLoad(hdr, vec2<i32>(pixel.xy), 0).rgb * u.exposure;
+    let peak = max(linear.r, max(linear.g, linear.b));
+    if (u.highlight_knee < 1.0 && peak > u.highlight_knee) {
+        let range = 1.0 - u.highlight_knee;
+        let mapped_peak = u.highlight_knee + range * (1.0 - exp(-(peak - u.highlight_knee) / range));
+        linear *= mapped_peak / peak;
+    }
+    let rgb = clamp(linear, vec3<f32>(0.0), vec3<f32>(1.0));
     let encoded = select(12.92 * rgb, 1.055 * pow(rgb, vec3<f32>(1.0 / 2.4)) - 0.055,
                          rgb > vec3<f32>(0.0031308));
     return vec4<f32>(encoded, 1.0);
 }
 """
 
-_UNIFORM_SIZE = 208
+_UNIFORM_SIZE = 224
 
 
 @dataclass(frozen=True)
@@ -279,6 +290,8 @@ class VolumeRenderConfig:
     step_count: int = 192
     detail_strength: float = 0.85
     exposure: float = 1.0
+    star_angular_limit: float = 0.0
+    highlight_knee: float = 1.0
 
     def __post_init__(self) -> None:
         dimensions = (self.width, self.height, self.step_count)
@@ -290,6 +303,10 @@ class VolumeRenderConfig:
             raise ValueError("detail_strength must be in [0, 1]")
         if not math.isfinite(self.exposure) or self.exposure < 0.0:
             raise ValueError("exposure must be finite and nonnegative")
+        if not math.isfinite(self.star_angular_limit) or self.star_angular_limit < 0.0:
+            raise ValueError("star_angular_limit must be finite and nonnegative")
+        if not 0.0 <= self.highlight_knee <= 1.0:
+            raise ValueError("highlight_knee must be in [0, 1]")
 
 
 class WgpuVolumeRenderer:
@@ -525,7 +542,8 @@ class WgpuVolumeRenderer:
             + proj.T.tobytes()
             + struct.pack("<4f", *pose.eye, pose.near)
             + self._scene_uniforms
-            + struct.pack("<4fI", config.detail_strength, width, height, config.exposure, config.step_count)
+            + struct.pack("<4fI2f", config.detail_strength, width, height, config.exposure,
+                          config.step_count, config.star_angular_limit, config.highlight_knee)
         )
         self._device.queue.write_buffer(self._uniform_buffer, 0, uniforms)
         encoder = self._device.create_command_encoder()

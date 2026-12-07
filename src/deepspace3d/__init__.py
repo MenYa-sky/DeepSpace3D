@@ -22,6 +22,7 @@ from .camera_paths import (
     build_interstellar_flythrough_path,
     build_nasa_flythrough_path,
     build_safe_cinematic_path,
+    build_starship_voyage_path,
     build_volume_orbit_path,
     build_volume_turntable_path,
     estimate_salient_focus,
@@ -47,7 +48,9 @@ from .presets import (
     BUILTIN_PRESETS, TARGET_PROFILES, TARGET_TYPES, NebulaPreset, PostProcessConfig, TargetProfile,
     apply_post_process, detect_target_type,
 )
-from .star_separation import StarSpriteAtlas, augment_surrounding_starfield, extract_star_sprite_atlas
+from .star_separation import (
+    StarSpriteAtlas, augment_starship_corridor_starfield, augment_surrounding_starfield, extract_star_sprite_atlas,
+)
 from .video_export import ASPECT_PRESETS, VideoWriter, resolve_output_dimensions
 from .volume_grid import NebulaVolume, VolumeGridConfig, build_nebula_volume, classify_volume_mode
 
@@ -84,6 +87,7 @@ __all__ = [
     "build_nasa_flythrough_path",
     "build_interstellar_flythrough_path",
     "build_safe_cinematic_path",
+    "build_starship_voyage_path",
     "build_volume_orbit_path",
     "build_volume_turntable_path",
     "estimate_salient_focus",
@@ -101,6 +105,7 @@ __all__ = [
     "build_nebula_volume",
     "classify_volume_mode",
     "augment_surrounding_starfield",
+    "augment_starship_corridor_starfield",
     "find_astap_database_dir",
     "VolumeRenderConfig",
     "WgpuVolumeRenderer",
