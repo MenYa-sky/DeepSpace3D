@@ -80,7 +80,7 @@ def test_corridor_depth_and_full_sky_are_seeded_from_donor_colors():
     assert np.all(np.linalg.norm(corridor[:, :2], axis=1) >= 0.22)
     assert np.all((corridor[:, 2] >= 0.8) & (corridor[:, 2] <= 9.0))
     assert np.ptp(corridor[:, 2]) > 8.0
-    assert field.radii[2:3202].max() <= 0.010
+    np.testing.assert_allclose(np.unique(field.radii[2:3202]), 2.25 * stars.radii / pipeline.default_camera_z())
     assert np.all((np.linalg.norm(sky, axis=1) >= 5.5) & (np.linalg.norm(sky, axis=1) <= 16.0))
     assert abs((sky > 0).mean(axis=0) - 0.5).max() < 0.04
     np.testing.assert_array_equal(np.unique(field.colors, axis=0), np.unique(stars.colors, axis=0))
@@ -135,13 +135,13 @@ def test_hd_scene_lazily_reuses_voyage_assets_for_preview_and_project(tmp_path, 
     settings, prepared = hd_scene
     assert prepared.engine == "hd_cloud"
     built = []
-    original = pipeline.build_nebula_volume
+    original = pipeline.build_gaussian_cloud
 
-    def record_build(rgb, config):
+    def record_build(rgb, config, **maps):
         built.append(config)
-        return original(rgb, config)
+        return original(rgb, config, **maps)
 
-    monkeypatch.setattr(pipeline, "build_nebula_volume", record_build)
+    monkeypatch.setattr(pipeline, "build_gaussian_cloud", record_build)
     cfg = pipeline.CameraExportConfig(camera_mode="starship_voyage", orbit_deg=103,
                                       output_width=128, duration_sec=1, out_dir=tmp_path / "video")
     path, _ = pipeline.build_camera_path_for_scene(prepared, cfg)
@@ -151,15 +151,19 @@ def test_hd_scene_lazily_reuses_voyage_assets_for_preview_and_project(tmp_path, 
     frames, fps = pipeline.render_preview_sequence(prepared, cfg, preview_width=128, max_frames=5)
     np.testing.assert_array_equal(first, frames[0])
     assert len(frames) == 5 and fps == 5
-    assert np.count_nonzero(frames[2] > 55) > np.count_nonzero(frames[0] > 55)
-    assert len(built) == 1 and built[0].floating_sky_cut and built[0].mode == "galaxy_disk"
+    # Measure target growth independently of the now-visible foreground stars.
+    voyage = prepared._starship_scene
+    with pipeline.preview_renderer(voyage, None, 128, first.shape[0]) as (renderer, quality):
+        far, near = [renderer.render_frame(path.poses[i], quality) for i in (0, path.num_frames // 2)]
+    assert np.count_nonzero(near > 55) > np.count_nonzero(far > 55)
+    assert len(built) == 1 and built[0].mode == "galaxy_disk"
     assert prepared.engine == "hd_cloud"
     state = ProjectState(replace(settings, volume_mode="galaxy_disk"), cfg)
     project = save_project(tmp_path / "voyage.ds3d.json", state)
     assert load_project(project) == state
     metrics = pipeline.export_scene_video(prepared, replace(cfg, fps=4))
-    assert metrics["frames"] == 4 and metrics["engine"] == "volume_r5"
-    assert metrics["backend"] == "wgpu-volume"
+    assert metrics["frames"] == 4 and metrics["engine"] == "gaussian_cloud"
+    assert metrics["backend"] == "wgpu-gaussian"
     assert len(built) == 1
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import CancelledError, Future
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 import hashlib
 from io import BytesIO
@@ -44,7 +44,7 @@ _DEFAULT_MAX_G_MAG = 16.5
 _GAIA_TAP_ENDPOINTS = (
     "https://gea.esac.esa.int/tap-server/tap",
     "https://gaia.aip.de/tap",
-    "https://gaia.ari.uni-heidelberg.de/tap",
+    "https://dc.g-vo.org/tap",
 )
 _GAIA_TAP_TIMEOUT_SEC = 8.0
 _GAIA_COLUMNS = ("source_id", "ra", "dec", "parallax", "parallax_error", "phot_g_mean_mag")
@@ -128,6 +128,8 @@ class GaiaSource:
     parallax_mas: float | None
     parallax_error_mas: float | None
     g_mag: float | None
+    bp_rp: float | None = None
+    catalog: str = "gaia_dr3"
 
 
 @dataclass(frozen=True)
@@ -523,7 +525,7 @@ def _query_gaia_tap(endpoint: str, cone: GaiaCone, row_limit: int, max_g_mag: fl
     import requests
 
     ra, dec, radius = map(float, (cone.ra_deg, cone.dec_deg, cone.radius_deg))
-    columns = ", ".join(_GAIA_COLUMNS)
+    columns = ", ".join((*_GAIA_COLUMNS, "bp_rp"))
     brightness = f"phot_g_mean_mag <= {max_g_mag} ORDER BY phot_g_mean_mag ASC, source_id ASC"
     if endpoint == _GAIA_TAP_ENDPOINTS[1]:
         # Constrain the spatial search first so PostgreSQL does not try to
@@ -538,7 +540,10 @@ def _query_gaia_tap(endpoint: str, cone: GaiaCone, row_limit: int, max_g_mag: fl
         """
     else:
         language = "ADQL"
-        table = "gaiadr3.gaia_source_lite" if endpoint == _GAIA_TAP_ENDPOINTS[2] else "gaiadr3.gaia_source"
+        table = "gaiadr3.gaia_source"
+        if endpoint == _GAIA_TAP_ENDPOINTS[2]:
+            table = "gaia.dr3lite"
+            columns = ", ".join((*_GAIA_COLUMNS, "(phot_bp_mean_mag - phot_rp_mean_mag) AS bp_rp"))
         query = f"""
             SELECT TOP {row_limit} {columns} FROM {table}
             WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {radius}))
@@ -605,6 +610,7 @@ def query_gaia_dr3_cone(
                     int(row["source_id"]), float(row["ra"]), float(row["dec"]),
                     _optional_float(row["parallax"]), _optional_float(row["parallax_error"]),
                     _optional_float(row["phot_g_mean_mag"]),
+                    _optional_float(row["bp_rp"]) if "bp_rp" in table.colnames else None,
                 )
                 for row in table
             )
@@ -670,6 +676,46 @@ def query_hipparcos_cone(
     check_cancelled(cancel_event)
     cache.store(cone, sources)
     return sources
+
+
+def query_widefield_catalog_stars(
+    ra_deg: float, dec_deg: float, *, inner_fov_deg: tuple[float, float],
+    outer_radius_deg: float = 12.0, cache_dir: Path = Path(".cache/gaia"),
+    row_limit: int = 3500, max_g_mag: float = 13.5, cancel_event: Event | None = None,
+) -> tuple[GaiaSource, ...]:
+    """Fetch independently cached, deadline-limited cones. The caller masks the rotated photo."""
+    from scipy.spatial import cKDTree
+
+    if not all(0 < f < 180 for f in inner_fov_deg):
+        raise ValueError("Invalid inner field of view")
+    root = Path(cache_dir) / "widefield"
+    # Sub-milliarcsecond differences between resized WCS grids share a cache entry.
+    center = round(ra_deg, 8) % 360, round(dec_deg, 8)
+    gaia = partial(query_gaia_dr3_cone, GaiaCone(*center, outer_radius_deg),
+                   cache=GaiaCatalogCache(root), row_limit=row_limit, max_g_mag=max_g_mag)
+    hip = partial(query_hipparcos_cone, GaiaCone(*center, min(22.0, 1.6 * outer_radius_deg)),
+                  cache=HipparcosCatalogCache(root / "hipparcos"))
+    rows = []
+    for name, query in (("gaia_dr3", gaia), ("hipparcos", hip)):
+        check_cancelled(cancel_event)
+        try:
+            rows.extend(replace(s, catalog=name) for s in query(cancel_event=cancel_event)
+                        if math.isfinite(s.ra_deg) and -90 <= s.dec_deg <= 90)
+        except CancelledError:
+            raise
+        except Exception as exc:
+            _LOG.warning("Wide-field %s unavailable (%s)", name, type(exc).__name__)
+    if not rows:
+        return ()
+    ra, dec = np.radians([(s.ra_deg, s.dec_deg) for s in rows]).T
+    directions = np.column_stack((np.cos(dec)*np.cos(ra), np.cos(dec)*np.sin(ra), np.sin(dec)))
+    neighbors = cKDTree(directions).query_pairs(2 * math.sin(math.radians(10 / 3600) / 2),
+                                                output_type="ndarray")
+    suppressed = set()
+    for first, second in neighbors[np.argsort(neighbors[:, 0])]:
+        if first not in suppressed:
+            suppressed.add(second)
+    return tuple(row for i, row in enumerate(rows) if i not in suppressed)
 
 
 def bailer_jones_distance_pc(

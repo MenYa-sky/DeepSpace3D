@@ -15,7 +15,8 @@ from .contracts import (
     look_at,
     perspective,
 )
-from .astro_catalog import find_astap_database_dir
+from .gaussian_cloud import GaussianCloudConfig, GaussianNebulaCloud, build_gaussian_cloud
+from .astro_catalog import find_astap_database_dir, query_widefield_catalog_stars
 from .camera_paths import (
     CAMERA_TEMPLATES,
     build_camera_template,
@@ -55,6 +56,7 @@ from .video_export import ASPECT_PRESETS, VideoWriter, resolve_output_dimensions
 from .volume_grid import NebulaVolume, VolumeGridConfig, build_nebula_volume, classify_volume_mode
 
 if TYPE_CHECKING:
+    from .renderers.wgpu_gaussian_renderer import GaussianRenderConfig, WgpuGaussianRenderer
     from .batch_queue import BatchJobResult, run_batch_projects
     from .pipeline import apply_local_edits_to_scene, render_auxiliary_view, render_preview_sequence
     from .renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
@@ -100,6 +102,12 @@ __all__ = [
     "save_depth_diagnostics",
     "NebulaParticleConfig",
     "build_nebula_particle_cloud",
+    "GaussianCloudConfig",
+    "GaussianNebulaCloud",
+    "build_gaussian_cloud",
+    "GaussianRenderConfig",
+    "WgpuGaussianRenderer",
+    "query_widefield_catalog_stars",
     "NebulaVolume",
     "VolumeGridConfig",
     "build_nebula_volume",
@@ -141,7 +149,9 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    if name in ("HdCloudRenderConfig", "WgpuHdCloudRenderer"):
+    if name in ("GaussianRenderConfig", "WgpuGaussianRenderer"):
+        from .renderers import wgpu_gaussian_renderer as renderer
+    elif name in ("HdCloudRenderConfig", "WgpuHdCloudRenderer"):
         from .renderers import wgpu_hd_cloud_renderer as renderer
     elif name in ("VolumeRenderConfig", "WgpuVolumeRenderer"):
         from .renderers import wgpu_volume_renderer as renderer
