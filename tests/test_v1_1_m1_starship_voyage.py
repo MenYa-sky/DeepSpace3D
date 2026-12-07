@@ -94,7 +94,7 @@ def test_corridor_depth_and_full_sky_are_seeded_from_donor_colors():
     np.testing.assert_array_equal(np.unique(field.colors, axis=0), np.unique(stars.colors, axis=0))
 
 
-@pytest.mark.parametrize("sweep", (45.0, 90.0, 150.0))
+@pytest.mark.parametrize("sweep", (15.0, 35.0, 60.0))
 def test_three_act_path_approaches_then_orbits_with_continuous_motion(sweep):
     focus = (0.12, -0.08)
     path = build_starship_voyage_path(focus_xy=focus, sweep_deg=sweep)
@@ -105,7 +105,8 @@ def test_three_act_path_approaches_then_orbits_with_continuous_motion(sweep):
     t = np.linspace(0.0, 1.0, len(offset))
     approach = t <= STARSHIP_APPROACH_END
     np.testing.assert_array_less(np.diff(radius[approach]), 0.0)
-    np.testing.assert_allclose(radius[(t >= STARSHIP_APPROACH_END) & (t <= STARSHIP_ORBIT_END)], 1.75)
+    np.testing.assert_allclose(radius[(t >= STARSHIP_APPROACH_END) & (t <= STARSHIP_ORBIT_END)],
+                               0.72 * pipeline.default_camera_z())
     yaw = np.unwrap(np.arctan2(offset[:, 0], offset[:, 2]))
     angles = np.interp([STARSHIP_APPROACH_END, STARSHIP_ORBIT_END], t, np.rad2deg(yaw))
     assert angles[1] - angles[0] == pytest.approx(sweep, abs=0.03)
@@ -119,13 +120,13 @@ def test_three_act_path_approaches_then_orbits_with_continuous_motion(sweep):
     assert np.max(np.abs(bank)) <= 3.5
 
 
-def test_starship_defaults_to_90_degrees_through_the_template():
+def test_starship_template_uses_35_degrees_and_export_defers_to_the_target():
     assert build_camera_template("starship_voyage") == build_starship_voyage_path(
         num_frames=300,
     )
-    assert pipeline.CameraExportConfig(camera_mode="starship_voyage").orbit_deg == 90
+    assert pipeline.CameraExportConfig(camera_mode="starship_voyage").orbit_deg is None
     with pytest.raises(ValueError, match="Starship sweep"):
-        pipeline.CameraExportConfig(camera_mode="starship_voyage", orbit_deg=151)
+        pipeline.CameraExportConfig(camera_mode="starship_voyage", orbit_deg=61)
 
 
 @pytest.fixture
@@ -143,18 +144,18 @@ def test_hd_scene_lazily_reuses_voyage_assets_for_preview_and_project(tmp_path, 
     settings, prepared = hd_scene
     assert prepared.engine == "hd_cloud"
     built = []
-    original = pipeline.build_gaussian_cloud
+    original = pipeline.build_hd_nebula_cloud
 
-    def record_build(rgb, config, **maps):
+    def record_build(rgb, *, config, **maps):
         built.append(config)
-        return original(rgb, config, **maps)
+        return original(rgb, config=config, **maps)
 
-    monkeypatch.setattr(pipeline, "build_gaussian_cloud", record_build)
-    cfg = pipeline.CameraExportConfig(camera_mode="starship_voyage", orbit_deg=103,
+    monkeypatch.setattr(pipeline, "build_hd_nebula_cloud", record_build)
+    cfg = pipeline.CameraExportConfig(camera_mode="starship_voyage", orbit_deg=45,
                                       output_width=128, duration_sec=1, out_dir=tmp_path / "video")
     path, _ = pipeline.build_camera_path_for_scene(prepared, cfg)
     assert not built
-    assert path.poses[0].eye[2] > 7.1
+    assert 6.7 < path.poses[0].eye[2] < 7.0
     first = pipeline.render_single_preview_frame(prepared, cfg, 0.0, preview_width=128)
     frames, fps = pipeline.render_preview_sequence(prepared, cfg, preview_width=128, max_frames=5)
     np.testing.assert_array_equal(first, frames[0])
@@ -164,14 +165,15 @@ def test_hd_scene_lazily_reuses_voyage_assets_for_preview_and_project(tmp_path, 
     with pipeline.preview_renderer(voyage, None, 128, first.shape[0]) as (renderer, quality):
         far, near = [renderer.render_frame(path.poses[i], quality) for i in (0, path.num_frames // 2)]
     assert np.count_nonzero(near > 55) > np.count_nonzero(far > 55)
-    assert len(built) == 1 and built[0].mode == "galaxy_disk"
+    assert len(built) == 1 and built[0].floating_sky_cut and built[0].veil_strength == 0
+    assert voyage.sprites is prepared.sprites
     assert prepared.engine == "hd_cloud"
     state = ProjectState(replace(settings, volume_mode="galaxy_disk"), cfg)
     project = save_project(tmp_path / "voyage.ds3d.json", state)
     assert load_project(project) == state
     metrics = pipeline.export_scene_video(prepared, replace(cfg, fps=4))
-    assert metrics["frames"] == 4 and metrics["engine"] == "gaussian_cloud"
-    assert metrics["backend"] == "wgpu-gaussian"
+    assert metrics["frames"] == 4 and metrics["engine"] == "hd_cloud"
+    assert metrics["backend"] == "wgpu-hd-cloud"
     assert len(built) == 1
 
 
@@ -190,10 +192,10 @@ def test_offscreen_workbench_switches_mode_and_renders_current_frame(hd_scene, t
         window._scene_built(config, scene)
         previous_angle = window.orbit.value()
         window.camera_mode.setCurrentIndex(window.camera_mode.findData("starship_voyage"))
-        assert (window.orbit.minimum(), window.orbit.maximum(), window.orbit.value()) == (45, 150, 90)
-        assert window.timeline_middle.text() == "逼近 → 绕飞"
+        assert (window.orbit.minimum(), window.orbit.maximum(), window.orbit.value()) == (15, 60, 35)
+        assert window.timeline_middle.text() == "逼近 → 掠飞 → 滑出"
         assert not window.timeline_middle.isHidden()
-        assert "逼近 → 绕飞" in window.timeline.toolTip()
+        assert "逼近 → 掠飞 → 滑出" in window.timeline.toolTip()
         window.timeline.setValue(round(0.75 * window.timeline.maximum()))
         window.preview_button.click()
         assert window._job is not None
@@ -203,9 +205,9 @@ def test_offscreen_workbench_switches_mode_and_renders_current_frame(hd_scene, t
             QTest.qWait(20)
         assert window._job is None
         frame, pose = window._camera_preview
-        assert pose.eye[0] - pose.target[0] > 1.0
+        assert pose.eye[0] - pose.target[0] > 0.6
         assert frame.max() > 60
-        assert scene._starship_scene.volume.mode == "galaxy_disk"
+        assert scene._starship_scene.volume.config.floating_sky_cut
         assert window.scene.engine == "hd_cloud"
         window.camera_mode.setCurrentIndex(window.camera_mode.findData("elliptical"))
         assert (window.orbit.minimum(), window.orbit.maximum(), window.orbit.value()) == (0, 30, previous_angle)

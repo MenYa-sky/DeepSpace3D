@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
-from .camera_paths import CAMERA_TEMPLATES
+from .camera_paths import CAMERA_TEMPLATES, STARSHIP_ORBIT_RANGE
 from .nebula_depth import LocalEdit
 from .presets import PostProcessConfig
 from .video_export import resolve_output_dimensions
@@ -100,6 +100,11 @@ def load_project(path: str | Path) -> ProjectState:
                 scene[name] = Path(scene[name])
         scene["local_edits"] = tuple(LocalEdit(**edit) for edit in scene.get("local_edits", ()))
         camera = dict(data["camera_config"])
+        angle = camera.get("orbit_deg")
+        if camera.get("camera_mode") == "starship_voyage" and isinstance(angle, (int, float)):
+            if STARSHIP_ORBIT_RANGE[1] < angle <= 150.0:
+                # Older voyage projects allowed sweeps up to 150 degrees.
+                camera["orbit_deg"] = STARSHIP_ORBIT_RANGE[1]
         camera["post_process"] = PostProcessConfig(**camera.get("post_process", {}))
         if "out_dir" in camera:
             camera["out_dir"] = Path(camera["out_dir"])
@@ -124,7 +129,10 @@ def _validate_settings(state: ProjectState) -> None:
         raise ValueError("Unknown reconstruction engine or volume mode")
     if camera.camera_mode not in (*CAMERA_TEMPLATES, "cinematic", "interstellar"):
         raise ValueError("Unknown camera mode")
-    for number in (scene.depth_range, scene.cloud_thickness, camera.dolly_fraction, camera.orbit_deg, camera.duration_sec):
+    numbers = (scene.depth_range, scene.cloud_thickness, camera.dolly_fraction, camera.duration_sec)
+    if camera.orbit_deg is not None:
+        numbers += (camera.orbit_deg,)
+    for number in numbers:
         if not math.isfinite(number):
             raise ValueError("Cloud and camera parameters must be finite")
     if type(camera.fps) is not int or camera.fps < 1 or round(camera.duration_sec * camera.fps) < 2:

@@ -15,10 +15,10 @@ from .contracts import CameraPath, CameraPose, default_camera_z, look_at
 CAMERA_TEMPLATES = (
     "elliptical", "push_in", "s_glide", "dual_focus", "breathe", "multi_focus", "turntable", "starship_voyage",
 )
-STARSHIP_ORBIT_RANGE = (45, 150)
-STARSHIP_SWEEP_DEG = 90
-STARSHIP_APPROACH_END = 0.44
-STARSHIP_ORBIT_END = 0.86
+STARSHIP_ORBIT_RANGE = (15, 60)
+STARSHIP_SWEEP_DEG = 35.0
+STARSHIP_APPROACH_END = 0.45
+STARSHIP_ORBIT_END = 0.85
 MAX_FOCUS_BOW = 0.65
 _CORNER_SIGNS = np.array(((-1, -1), (-1, 1), (1, -1), (1, 1)))
 _FOCUS_LIMIT = 0.55
@@ -738,23 +738,25 @@ def build_starship_voyage_path(
     fov_y_deg: float = 45.0,
     focus_xy: tuple[float, float] = (0.0, 0.0),
     sweep_deg: float = STARSHIP_SWEEP_DEG,
-    approach_z: float = 7.2,
-    orbit_radius: float = 1.75,
-    elevation_deg: float = 14.0,
+    approach_z: float | None = None,
+    orbit_radius: float | None = None,
+    elevation_deg: float = 9.0,
 ) -> CameraPath:
-    """Approach in depth, orbit a fixed focus, and coast out on the far side."""
+    """Approach in depth, glide obliquely past a fixed focus, and coast out."""
     if num_frames < 2 or fps < 1:
         raise ValueError("At least two frames and positive FPS are required")
-    default_camera_z(fov_y_deg)
+    home_z = default_camera_z(fov_y_deg)
+    approach_z = 2.85 * home_z if approach_z is None else approach_z
+    orbit_radius = 0.72 * home_z if orbit_radius is None else orbit_radius
     if len(focus_xy) != 2 or not all(map(math.isfinite, (*focus_xy, approach_z, orbit_radius, elevation_deg))):
         raise ValueError("Focus, distances, and elevation must be finite")
     if not STARSHIP_ORBIT_RANGE[0] <= sweep_deg <= STARSHIP_ORBIT_RANGE[1]:
-        raise ValueError("Starship sweep must be in [45, 150] degrees")
+        raise ValueError("Starship sweep must be in [15, 60] degrees")
     if not 0.0 < orbit_radius < approach_z or abs(elevation_deg) >= 65.0:
         raise ValueError("Orbit radius must be below the approach distance and elevation within (-65, 65)")
 
     entry, exit = STARSHIP_APPROACH_END, STARSHIP_ORBIT_END
-    turn_in, turn_out = 0.06, 0.09
+    turn_in, turn_out = 0.06, 1.0 - exit
     elevation = math.radians(elevation_deg)
 
     def ease(t: float) -> float:
@@ -767,13 +769,14 @@ def build_starship_voyage_path(
     turn_start = entry - turn_in / 2.0
     entry_offset = turn_in * turn_ramp(0.5)
     angular_speed = math.radians(sweep_deg) / (exit - entry - entry_offset)
+    yaw_bias = min(0.0, math.radians(60.0 - sweep_deg) - 0.5 * angular_speed * turn_out)
     poses = []
     for index in range(num_frames):
         t = index / (num_frames - 1)
         approach = ease(t / entry)
         orbit = ease((t - entry) / (exit - entry))
         coast = ease((t - exit) / (1.0 - exit))
-        radius = approach_z + (orbit_radius - approach_z) * approach + 0.46 * orbit_radius * coast
+        radius = approach_z + (orbit_radius - approach_z) * approach + 0.18 * orbit_radius * coast
         if t < turn_start + turn_in:
             q = max(0.0, (t - turn_start) / turn_in)
             yaw = angular_speed * (turn_in * turn_ramp(q) - entry_offset)
@@ -783,9 +786,10 @@ def build_starship_voyage_path(
         else:
             q = min(1.0, (t - exit) / turn_out)
             yaw = math.radians(sweep_deg) + angular_speed * turn_out * (q - turn_ramp(q))
-        pitch = elevation * (-0.13 + 0.50 * approach + 0.43 * math.sin(math.pi * orbit) + 0.35 * orbit + 0.12 * coast)
-        roll = math.radians(3.2) * math.sin(math.tau * orbit)
-        poses.append(_volume_orbit_pose(radius, yaw, pitch, roll, fov_y_deg, focus_xy=focus_xy))
+        pitch = elevation * (0.12 * (1.0 - approach) + 0.72 * approach
+                             + 0.28 * math.sin(math.pi * orbit) - 0.12 * coast)
+        roll = math.radians(3.5) * math.sin(math.tau * orbit)
+        poses.append(_volume_orbit_pose(radius, yaw + yaw_bias, pitch, roll, fov_y_deg, focus_xy=focus_xy))
     return CameraPath(poses, fps)
 
 

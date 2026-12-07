@@ -612,7 +612,8 @@ def augment_surrounding_starfield(
     )
 
 
-def _project_voyage_catalog(sources, center, fov, sky_to_image, aspect, corridor_z_max, donors):
+def _project_voyage_catalog(sources, center, fov, sky_to_image, aspect, corridor_z_max, donors, *,
+                            optical=False, launch_z=_VOYAGE_LAUNCH_Z):
     """Embed gnomonic catalog rays around the photo footprint in the approach camera."""
     ra0, dec0 = np.radians(center)
     ra, dec = np.radians([(s.ra_deg, s.dec_deg) for s in sources]).T
@@ -629,20 +630,28 @@ def _project_voyage_catalog(sources, center, fov, sky_to_image, aspect, corridor
     if not selected:
         return None
     xy = photo_xy[keep] * (aspect, 1)
+    if optical:
+        magnitude = np.array([s.g_mag if s.g_mag is not None and math.isfinite(s.g_mag) else 16.0 for s in selected])
+        order = np.argsort(magnitude, kind="stable")[:1600]
+        order = order[:min(len(order), max(500, np.count_nonzero(magnitude <= 12.5)))]
+        selected = [selected[i] for i in order]
+        xy = xy[order]
     pc = np.array([bailer_jones_distance_pc(s.parallax_mas, s.parallax_error_mas)
                    if s.parallax_mas is not None and s.parallax_error_mas and s.parallax_error_mas > 0
                    else 12000.0 for s in selected])
     # A ray through its nominal-plane photo coordinate sets both the azimuth
     # and angular separation. Intersect far rays with the outer scene sphere.
     radius = 6 + 12 * np.clip(np.log(pc / 350) / np.log(12000 / 350), 0, 1)
-    launch_z = _VOYAGE_LAUNCH_Z
     slopes = xy / launch_z
     a = 1 + np.sum(slopes**2, axis=1)
     # Choose the enclosing sphere for rays missing a sphere smaller than the launch radius.
     radius = np.maximum(radius, launch_z + 0.01)
     distance = (launch_z + np.sqrt(launch_z**2 + a*(radius**2-launch_z**2))) / a
     near = pc < 350
-    corridor_z = 0.8 + (min(corridor_z_max, launch_z - 0.06) - 0.8) * np.clip(np.log(350/pc) / np.log(350/5), 0, 1)
+    corridor_floor = 1.0 if optical else 0.8
+    corridor_z = corridor_floor + (min(corridor_z_max, launch_z - 0.06) - corridor_floor) * np.clip(
+        np.log(350 / pc) / np.log(350 / 5), 0, 1,
+    )
     distance[near] = launch_z - corridor_z[near]
     positions = np.column_stack((slopes * distance[:, None], launch_z - distance))
     mag = np.array([13.5 if s.g_mag is None else s.g_mag for s in selected])
@@ -663,7 +672,14 @@ def _project_voyage_catalog(sources, center, fov, sky_to_image, aspect, corridor
         if s.bp_rp is not None:
             colors[i] = [np.interp(s.bp_rp, [-0.4, 0.8, 3], ch)
                          for ch in ([0.62, 1, 1], [0.77, 0.97, 0.6], [1, 0.92, 0.34])]
-    intensity = np.clip(flux + 0.12 * 10**np.clip(-0.24*(mag-6), -3, 1), 0, 1.45)
+    if optical:
+        # Astronomical magnitude is logarithmic in flux. Use a soft display
+        # shoulder for the bright end, keeping relative order and color.
+        relative_flux = 10**np.clip(-0.4 * (mag - 9.2), -6.0, 6.0)
+        intensity = 0.13 + 1.05 * relative_flux / (1.0 + relative_flux)
+        angular = 0.0034 + 0.0013 * np.sqrt(intensity)
+    else:
+        intensity = np.clip(flux + 0.12 * 10**np.clip(-0.24*(mag-6), -3, 1), 0, 1.45)
     codes = np.array([HIPPARCOS_DEPTH_SOURCE if s.catalog == "hipparcos" else GAIA_DR3_DEPTH_SOURCE
                       for s in selected], dtype=np.uint8)
     return StarField(positions.astype('f'), colors.astype('f'), (angular*distance).astype('f'),
@@ -768,18 +784,24 @@ def augment_starship_corridor_starfield(
     corridor_count: int | None = None, ambient_count: int | None = None, seed: int = 42,
     widefield_sources: Sequence[GaiaSource] = (), field_center_radec: tuple[float, float] | None = None,
     field_fov_deg: tuple[float, float] | None = None, sky_to_image=((-1., 0.), (0., 1.)),
+    optical: bool = False,
 ) -> StarField:
-    """Join the photographic stars to a catalog, a donor halo and the voyage corridor."""
+    """Join photo stars to the voyage sky. Optical mode uses a sparse, flux-mapped field."""
     if not 0.0 < aspect < math.inf or not 0.8 <= corridor_z_max < math.inf:
         raise ValueError("Aspect must be positive and corridor_z_max must be at least 0.8")
     if corridor_count is None:
-        corridor_count = int(np.clip(round(2.0 * stars.count), 3200, 14000))
+        corridor_count = 1550 if optical else int(np.clip(round(2.0 * stars.count), 3200, 14000))
     if ambient_count is None:
-        ambient_count = int(np.clip(round(3.2 * stars.count), 4500, 20000))
+        ambient_count = 2700 if optical else int(np.clip(round(3.2 * stars.count), 4500, 20000))
     if any(not isinstance(count, (int, np.integer)) or count < 0 for count in (corridor_count, ambient_count)):
         raise ValueError("Star counts must be nonnegative integers")
     home_z = default_camera_z(fov_y_deg)
     rng = np.random.default_rng(seed)
+    if optical:
+        if corridor_z_max < 1.0:
+            raise ValueError("Optical corridor_z_max must be at least 1.0")
+        return _optical_voyage_stars(stars, aspect, home_z, corridor_z_max, corridor_count, ambient_count, rng,
+                                    widefield_sources, field_center_radec, field_fov_deg, sky_to_image)
     photo = _photo_edge(stars, aspect, home_z)
     z = rng.uniform(0.8, corridor_z_max, corridor_count)
     phi = rng.uniform(0.0, math.tau, corridor_count)
@@ -822,6 +844,47 @@ def augment_starship_corridor_starfield(
     halo = _voyage_halo(photo, [extra] if real is None else [extra, real], aspect, home_z, rng)
     fields = [field for field in (photo, extra, halo, real) if field is not None]
     return StarField(**{key: np.concatenate([getattr(f, key) for f in fields])
+                        for key in ("positions", "colors", "radii", "intensities", "confidences", "source_codes")},
+                     seed=stars.seed)
+
+
+def _optical_voyage_stars(stars, aspect, home_z, z_max, corridor_count, ambient_count, rng,
+                          sources, center, fov, sky_to_image) -> StarField:
+    launch_z = 2.85 * home_z
+    z = rng.uniform(1.0, z_max, corridor_count)
+    phi = rng.uniform(0.0, math.tau, corridor_count)
+    outer = (2.5 + 0.20 * z) * max(1.0, aspect**0.35)
+    radial = np.sqrt(rng.uniform(0.35**2, outer**2))
+    close = corridor_count // 10
+    radial[:close] = np.sqrt(rng.uniform(0.35**2, 1.60**2, close))
+    corridor = np.column_stack((radial * np.cos(phi), radial * np.sin(phi), z))
+    direction = rng.normal(size=(ambient_count, 3))
+    direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+    distance = rng.uniform(12.0, 24.0, ambient_count)
+    sky = direction * distance[:, None] + (0.0, 0.0, launch_z)
+
+    count = corridor_count + ambient_count
+    # Inverse CDF of a truncated power law gives a sparse bright tail.
+    slope = -1.45
+    intensity = (0.15**slope + rng.random(count) * (1.25**slope - 0.15**slope))**(1.0 / slope)
+    angular = 0.0033 + 0.0015 * np.sqrt(intensity)
+    if stars.count:
+        colors = stars.colors[rng.integers(stars.count, size=count)]
+    else:
+        color_index = np.clip(rng.normal(0.85, 0.65, count), -0.4, 3.0)
+        colors = np.column_stack([np.interp(color_index, [-0.4, 0.8, 3.0], channel)
+                                  for channel in ([0.62, 1, 1], [0.77, 0.97, 0.6], [1, 0.92, 0.34])])
+    corridor_radius = angular[:corridor_count] * np.clip(launch_z - z, 1.3, 5.0)
+    extra = StarField(np.concatenate((corridor, sky)).astype("f"), colors.astype("f"),
+                      np.concatenate((corridor_radius, angular[corridor_count:] * distance)).astype("f"),
+                      intensity.astype("f"), np.zeros(count, "f"), np.zeros(count, "B"), stars.seed)
+    fields = [stars, extra]
+    if sources and center is not None and fov is not None:
+        catalog = _project_voyage_catalog(sources, center, fov, sky_to_image, aspect, z_max, stars,
+                                          optical=True, launch_z=launch_z)
+        if catalog is not None:
+            fields.append(catalog)
+    return StarField(**{key: np.concatenate([getattr(field, key) for field in fields])
                         for key in ("positions", "colors", "radii", "intensities", "confidences", "source_codes")},
                      seed=stars.seed)
 
