@@ -119,12 +119,12 @@ def test_workbench_target_default_and_engine_specific_orbit(tmp_path, monkeypatc
         window.apply_preset_button.click()
         assert (window.depth_range.value(), window.cloud_thickness.value()) == (95, 20)
 
-        window.camera_mode.setCurrentIndex(window.camera_mode.findData("turntable"))
-        assert window.camera_mode.currentText() == "孤立天体弧绕 (turntable)"
-        assert (window.orbit.minimum(), window.orbit.maximum(), window._camera_config().orbit_deg) == (4, 28, 22)
+        window._select_camera_mode("turntable")
+        assert window.camera_mode.currentText() == "椭圆横掠 (elliptical)"
+        assert (window.orbit.minimum(), window.orbit.maximum(), window._camera_config().orbit_deg) == (0, 30, 18)
         window.orbit.setValue(17)
         window.engine.setCurrentIndex(window.engine.findData("volume_r5"))
-        assert window.orbit.value() == 360
+        assert window.orbit.value() == 17
         window.engine.setCurrentIndex(window.engine.findData("hd_cloud"))
         assert window.orbit.value() == 17
 

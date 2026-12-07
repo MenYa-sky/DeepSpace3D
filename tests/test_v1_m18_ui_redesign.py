@@ -34,14 +34,14 @@ def window(tmp_path, monkeypatch):
 @pytest.mark.parametrize("width,height", [(1400, 860), (1280, 760), (1160, 720)])
 def test_drawer_navigation_and_pinned_build(window, width, height):
     window.resize(width, height)
-    for step, title in enumerate(("素材与重建", "深度雕刻", "运镜与调色", "导出与批量")):
+    for step, title in enumerate(("素材与重建", "运镜与调色", "导出与批量")):
         window.step_buttons.button(step).click()
-        if step == 2:
+        if step == 1:
             window.aspect_preset.setCurrentIndex(window.aspect_preset.findData("custom"))
             window.camera_mode.setCurrentIndex(window.camera_mode.findData("multi_focus"))
         QApplication.processEvents()
         assert window.step_title.text() == title
-        assert window.control_tabs.currentIndex() == (0, 0, 1, 2)[step]
+        assert window.control_tabs.currentIndex() == step
         assert window.build_button.isVisible() == (step == 0)
         assert window.width() == width
         for scroll in window.findChildren(QScrollArea):
@@ -57,11 +57,11 @@ def test_drawer_navigation_and_pinned_build(window, width, height):
         window.step_buttons.button(0).click()
         button.click()
         QApplication.processEvents()
-        assert window.step_buttons.checkedId() == 3
+        assert window.step_buttons.checkedId() == 2
         group = window.hardware_group if button.text() == "硬件" else window.cache_group
         assert window.export_scroll.viewport().rect().contains(group.mapTo(window.export_scroll.viewport(), group.rect().center()))
     window.control_tabs.setCurrentIndex(1)
-    assert window.step_buttons.checkedId() == 2
+    assert window.step_buttons.checkedId() == 1
 
 
 def test_toolbar_actions_and_real_workbench_captures(window, tmp_path, monkeypatch):
@@ -82,9 +82,7 @@ def test_toolbar_actions_and_real_workbench_captures(window, tmp_path, monkeypat
     if not finished.count():
         loop.exec()
     assert window._job is None and window.scene is not None, window.statusBar().currentMessage()
-    window.mode_buttons.button(1).click()
-    assert window.preview.brush_mode
-    window.mode_buttons.button(0).click()
+    assert window.focus_mode_button.isChecked() and window.explore_button.isEnabled()
     window.quick_view.setCurrentIndex(window.view_selector.findData("depth"))
     assert window.view_selector.currentData() == "depth"
     window.view_selector.setCurrentIndex(0)
@@ -101,7 +99,7 @@ def test_toolbar_actions_and_real_workbench_captures(window, tmp_path, monkeypat
     window._set_arc_bows((.18, -.14))
     assert window.preview.multi_focus and len(window.preview.focus_points) == 3
     CAPTURES.mkdir(parents=True, exist_ok=True)
-    for step, filename in ((0, "workbench_step1_material.png"), (2, "workbench_step3_camera.png")):
+    for step, filename in ((0, "workbench_step1_material.png"), (1, "workbench_step2_camera.png")):
         window.step_buttons.button(step).click()
         QApplication.processEvents()
         assert window.preview.image_rect().width() > 600
@@ -119,7 +117,7 @@ def test_toolbar_actions_and_real_workbench_captures(window, tmp_path, monkeypat
     window.quick_save.click()
     assert project.is_file()
     requests = []
-    monkeypatch.setattr(window, "_start_job", lambda operation, receive, label: requests.append(label))
+    monkeypatch.setattr(window, "_start_job", lambda operation, receive, label, **kwargs: requests.append(label))
     window.quick_open.click()
     window.quick_web.click()
     window.quick_mp4.click()

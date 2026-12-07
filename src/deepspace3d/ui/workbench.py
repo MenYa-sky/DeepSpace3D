@@ -11,21 +11,21 @@ import math
 import os
 from time import monotonic
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from uuid import uuid4
 
 import numpy as np
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, QSaveFile, QIODevice, QSignalBlocker, Qt, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QEvent, QPointF, QRectF, QSize, QSaveFile, QIODevice, QSignalBlocker, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QColor, QDesktopServices, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QInputDialog, QLineEdit, QMenu, QFileDialog, QFormLayout, QGroupBox,
     QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QProgressBar, QPushButton, QScrollArea,
-    QButtonGroup, QDialog, QDialogButtonBox, QFrame, QSizePolicy, QSlider, QSplitter, QStackedWidget,
+    QButtonGroup, QDialog, QDialogButtonBox, QFrame, QSizePolicy, QSlider, QSplitter,
     QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import theme
-from ..astro_catalog import resolve_target_hint
+from ..astro_catalog import check_cancelled, resolve_target_hint
 from ..cache_manager import CACHE_ROOT, cache_usage, clean_reproducible_cache
 from ..user_presets import UserPresets
 from ..batch_queue import BatchJobResult, load_batch_state, run_batch_projects
@@ -42,7 +42,7 @@ from ..pipeline import (
     CameraExportConfig, PreparedVolumeScene, Progress, VolumeSceneConfig,
     _DEFAULT_PREVIEW_EDGE, _MAX_VOLUME_WORKING_EDGE, _camera_stars, _check_video_output_dir, _render_preview_with_pose, _rgb8,
     _volume_source_paths, apply_local_edits_to_scene, preview_renderer,
-    export_intermediate_maps, export_scene_video, inspect_scene_quality, prepare_volume_scene, render_camera_route, render_auxiliary_view, render_preview_sequence,
+    export_scene_video, inspect_scene_quality, prepare_volume_scene, render_camera_route, render_auxiliary_view, render_preview_sequence,
 )
 from ..project_io import ProjectState, autosave_path, load_project, load_recoverable_session, save_project
 from ..presets import (
@@ -69,7 +69,7 @@ _PROGRESS_LABELS = {
     "encode": "完成 MP4 编码", "transcode": "转码 1080p 分享版", "done": "导出完成",
 }
 
-_STEPS = (("素材", "素材与重建", "material"), ("雕刻", "深度雕刻", "sculpt"),
+_STEPS = (("素材", "素材与重建", "material"),
           ("运镜", "运镜与调色", "camera"), ("导出", "导出与批量", "export"))
 
 
@@ -98,9 +98,6 @@ class FocusPreviewWidget(QLabel):
     focus_b_picked = Signal(float, float)
     marker_dragged = Signal(int, float, float)
     bows_edited = Signal(tuple)
-    brush_pressed = Signal(float, float)
-    brush_moved = Signal(float, float)
-    brush_released = Signal()
 
     def __init__(self) -> None:
         super().__init__("选择深空照片或样本目录")
@@ -125,11 +122,6 @@ class FocusPreviewWidget(QLabel):
         self._drag = None
         self._hover = None
         self.pick_focus_b = False
-        self.brush_mode = False
-        self.brush_radius = 0.09
-        self.brush_edits: tuple[LocalEdit, ...] = ()
-        self._brush_hover: QPointF | None = None
-        self._painting = False
         self.show_guides = True
 
     def set_image(self, rgb: np.ndarray, *, aspect: float | None = None, pose: CameraPose | None = None) -> None:
@@ -146,7 +138,6 @@ class FocusPreviewWidget(QLabel):
     def clear_image(self) -> None:
         self._image = QPixmap()
         self._view = self._pose = None
-        self._brush_hover = None
         self.unsetCursor()
         self.update()
 
@@ -187,14 +178,6 @@ class FocusPreviewWidget(QLabel):
         button = event.button()
         left = button == Qt.MouseButton.LeftButton
         right = button == Qt.MouseButton.RightButton
-        if self.brush_mode:
-            pos = event.position()
-            if left and rect.contains(pos):
-                self._painting = True
-                self._brush_hover = pos
-                self.brush_pressed.emit(*self._brush_coordinates(rect, pos))
-                event.accept()
-            return
         if not (left or (right and self.dual_focus)) or not rect.contains(event.position()):
             super().mousePressEvent(event)
             return
@@ -285,33 +268,19 @@ class FocusPreviewWidget(QLabel):
             self.focus_arc_bows = tuple(bows)
         self.update()
 
-    @staticmethod
-    def _brush_coordinates(rect: QRectF, pos: QPointF) -> tuple[float, float]:
-        return (
-            min(1.0, max(0.0, (pos.x() - rect.left()) / rect.width())),
-            min(1.0, max(0.0, (pos.y() - rect.top()) / rect.height())),
-        )
-
     def mouseMoveEvent(self, event) -> None:
-        if not self.brush_mode:
-            if self._drag is not None:
-                if self._drag_moved or event.position() != self._drag_start:
-                    self._drag_moved = True
-                    self._move_handle(event.position())
-                return
-            hit = self._hit_test(self.image_rect(), event.position())
-            hover = hit[:2] if hit else None
-            if hover != self._hover:
-                self._hover = hover
-                self.setCursor(Qt.CursorShape.OpenHandCursor if hover else Qt.CursorShape.CrossCursor)
-                self.update()
-            super().mouseMoveEvent(event)
+        if self._drag is not None:
+            if self._drag_moved or event.position() != self._drag_start:
+                self._drag_moved = True
+                self._move_handle(event.position())
             return
-        rect, pos = self.image_rect(), event.position()
-        self._brush_hover = pos if rect.contains(pos) else None
-        if self._painting and self._brush_hover is not None:
-            self.brush_moved.emit(*self._brush_coordinates(rect, pos))
-        self.update()
+        hit = self._hit_test(self.image_rect(), event.position())
+        hover = hit[:2] if hit else None
+        if hover != self._hover:
+            self._hover = hover
+            self.setCursor(Qt.CursorShape.OpenHandCursor if hover else Qt.CursorShape.CrossCursor)
+            self.update()
+        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
         if self._drag is not None and event.button() == Qt.MouseButton.LeftButton:
@@ -325,16 +294,9 @@ class FocusPreviewWidget(QLabel):
             self._drag = None
             event.accept()
             return
-        if self._painting and event.button() == Qt.MouseButton.LeftButton:
-            self.mouseMoveEvent(event)
-            self._painting = False
-            self.brush_released.emit()
-            event.accept()
-            return
         super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event) -> None:
-        self._brush_hover = None
         self._hover = None
         self.update()
         super().leaveEvent(event)
@@ -386,18 +348,6 @@ class FocusPreviewWidget(QLabel):
                                    (bounds.bottomLeft(), 1, -1), (bounds.bottomRight(), -1, -1)):
                 painter.drawLine(corner, corner + QPointF(14 * dx, 0))
                 painter.drawLine(corner, corner + QPointF(0, 14 * dy))
-        if self.brush_mode:
-            painter.setPen(QPen(QColor(225, 240, 250, 105), 1.0))
-            for edit in self.brush_edits:
-                pos = QPointF(rect.left() + rect.width() * edit.cx, rect.top() + rect.height() * edit.cy)
-                painter.drawEllipse(pos, 2, 2)
-            if self._brush_hover is not None:
-                radius = min(rect.width(), rect.height()) * self.brush_radius
-                painter.setPen(QPen(QColor(14, 20, 27, 180), 3.0))
-                painter.drawEllipse(self._brush_hover, radius, radius)
-                painter.setPen(QPen(QColor(218, 245, 250, 205), 1.0))
-                painter.drawEllipse(self._brush_hover, radius, radius)
-            return
         foci = self._foci()
         markers = [self._marker_position(rect, xy) for xy in foci]
         painter.setPen(QPen(QColor(theme.GOLD), 1.4, Qt.PenStyle.DashLine))
@@ -440,22 +390,44 @@ class FocusPreviewWidget(QLabel):
                 painter.drawEllipse(marker, 3, 3)
 
 
-class _Job(QThread):
+class _Job(QObject):
     progress = Signal(int, int, str)
     result = Signal(object)
     error = Signal(str)
 
-    def __init__(self, operation: Callable[[Progress], object], parent: QWidget) -> None:
-        super().__init__(parent)
+    finished = Signal()
+
+    def __init__(self, operation: Callable[[Progress], object], cancel: Event | None, *, finish_cleanup: bool) -> None:
+        super().__init__()
         self.operation = operation
+        self.cancel = cancel if cancel is not None else Event()
+        # Let the worker finish native cleanup independently of the window.
+        self._thread = Thread(target=self.run, name="deepspace-workbench", daemon=not finish_cleanup)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def wait(self, timeout: int | None = None) -> bool:
+        self._thread.join(None if timeout is None else timeout / 1000)
+        return not self._thread.is_alive()
+
+    def _report(self, done: int, total: int, stage: str) -> None:
+        check_cancelled(self.cancel)
+        self.progress.emit(done, total, stage)
 
     def run(self) -> None:
         try:
-            result = self.operation(self.progress.emit)
+            check_cancelled(self.cancel)
+            result = self.operation(self._report)
+            check_cancelled(self.cancel)
+        except CancelledError:
+            pass
         except Exception as exc:
             self.error.emit(str(exc) or type(exc).__name__)
         else:
             self.result.emit(result)
+        finally:
+            self.finished.emit()
 
 
 def _combo(items: list[tuple[str, object]], selected: int = 0) -> QComboBox:
@@ -497,13 +469,7 @@ def _select_data(combo: QComboBox, value: object, label: str | None = None) -> N
 class _TuningSnapshot:
     scene_config: VolumeSceneConfig
     camera_config: CameraExportConfig
-    brush_history: tuple[tuple[LocalEdit, ...], ...]
-    brush_index: int
-    applied_edits: tuple[LocalEdit, ...]
-    brush_controls: tuple[int, int, int]
-    interaction: int
     view: int
-    pick_focus_b: bool
     timeline_fraction: float
     angles: dict[str, int]
     preset: str
@@ -548,8 +514,6 @@ class DeepSpaceWorkbench(QMainWindow):
         self.sample_path: Path | None = None
         self.starless_path: Path | None = None
         self.stars_path: Path | None = None
-        self.depth_map_path: Path | None = None
-        self.thickness_map_path: Path | None = None
         self.scene: PreparedVolumeScene | None = None
         self._built_cfg: VolumeSceneConfig | None = None
         self._camera_preview: tuple[np.ndarray, CameraPose | None] | None = None
@@ -559,7 +523,7 @@ class DeepSpaceWorkbench(QMainWindow):
         self._live_cache: _LivePreview | None = None
         self._live_cancel: Event | None = None
         self._build_cancel: Event | None = None
-        self._retiring_builds: set[_Job] = set()
+        self._retiring_jobs: set[_Job] = set()
         self._build_lock = Lock()
         self._live_started = 0.0
         self._live_start_timeline = 0
@@ -593,12 +557,7 @@ class DeepSpaceWorkbench(QMainWindow):
         self._hardware_recommendation = None
         self._gpu_name = ""
         self._batch_update.connect(self._batch_progress)
-        self._edit_history: list[tuple[LocalEdit, ...]] = [()]
-        self._edit_index = 0
-        self._applied_edits: tuple[LocalEdit, ...] = ()
-        self._stroke: list[LocalEdit] = []
         self._manual_focus: tuple[float, float] | None = None
-        self._manual_focus_b: tuple[float, float] | None = None
         self._input_aspect = 1.0
         self._output_dir = _ROOT / CameraExportConfig().out_dir
         self._project_path: Path | None = None
@@ -607,10 +566,10 @@ class DeepSpaceWorkbench(QMainWindow):
         self._fps = _FPS
         self._job: _Job | None = None
         self._receive_result: Callable[[object], None] | None = None
-        self._close_when_idle = False
+        self._closing = False
         self._angle_mode = "arc"
         self._angles = {
-            "arc": round(TARGET_PROFILES["emission"].orbit_deg), "hd_cloud": 22, "volume_r5": 360,
+            "arc": round(TARGET_PROFILES["emission"].orbit_deg),
             "starship_voyage": STARSHIP_SWEEP_DEG,
         }
 
@@ -659,13 +618,13 @@ class DeepSpaceWorkbench(QMainWindow):
         theme.dark_title_bar(self)
 
     def _schedule_autosave(self) -> None:
-        if self.sample_path is not None:
+        if self.sample_path is not None and not self._closing:
             self._autosave_timer.start()
 
     def _autosave(self) -> None:
         if self.sample_path is None or not self.sample_path.exists():
             return
-        state = ProjectState(replace(self._scene_settings(), local_edits=self.local_edits), self._camera_config())
+        state = ProjectState(self._scene_settings(), self._camera_config())
         try:
             path = autosave_path(self._cache_root)
             if state != self._last_saved_state or not path.is_file():
@@ -782,17 +741,8 @@ class DeepSpaceWorkbench(QMainWindow):
         except (ValueError, KeyError, TypeError, OSError) as exc:
             self._job_error(str(exc))
 
-    def _export_maps(self) -> None:
-        directory = QFileDialog.getExistingDirectory(self, "导出中间图", str(self._output_dir))
-        scene = self.scene
-        if directory and scene is not None:
-            self._start_job(lambda _: export_intermediate_maps(scene, directory),
-                            lambda result: self.statusBar().showMessage(f"已导出 {len(result)} 张中间图"),
-                            "导出中间图")
-
     def _tab_changed(self, index: int) -> None:
-        step = self.scene_pages.currentIndex() if index == 0 else index + 1
-        self._update_step_heading(step)
+        self._update_step_heading(index)
         if index == 2:
             self._load_hardware()
             self._update_cache_label()
@@ -883,9 +833,6 @@ class DeepSpaceWorkbench(QMainWindow):
         body.setContentsMargins(10, 8, 10, 8)
         body.setSpacing(8)
         layout.addLayout(body, 1)
-        self.interaction_mode = _combo([("选焦点", "focus"), ("深度笔刷", "brush")])
-        self.interaction_mode.setAccessibleName("画布操作")
-        self.interaction_mode.currentIndexChanged.connect(self._interaction_changed)
         self.view_selector = _combo([("星云预览", "preview"), ("深度图", "depth"), ("暗尘埃掩膜", "dust"),
                                      ("厚度图", "thickness"), ("恒星距离分布", "star_distance"),
                                      ("镜头路线预览", "camera_route")])
@@ -893,13 +840,9 @@ class DeepSpaceWorkbench(QMainWindow):
         self.view_selector.currentIndexChanged.connect(self._refresh_canvas)
         self.preview = FocusPreviewWidget()
         self.preview.focus_picked.connect(self._pick_focus)
-        self.preview.focus_b_picked.connect(self._pick_focus_b)
         self.preview.marker_dragged.connect(self._move_focus)
         self.preview.bows_edited.connect(self._set_arc_bows)
         self.preview.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        self.preview.brush_pressed.connect(self._start_stroke)
-        self.preview.brush_moved.connect(self._extend_stroke)
-        self.preview.brush_released.connect(self._finish_stroke)
         body.addWidget(self.preview, 1)
         overlay = QVBoxLayout(self.preview)
         overlay.setContentsMargins(0, 8, 0, 0)
@@ -908,16 +851,18 @@ class DeepSpaceWorkbench(QMainWindow):
         tools = QHBoxLayout(self.canvas_tools)
         tools.setContentsMargins(6, 4, 6, 4)
         tools.setSpacing(2)
-        self.mode_buttons = QButtonGroup(self)
-        for index, glyph in enumerate(("focus", "sculpt")):
-            button = QPushButton(self.interaction_mode.itemText(index))
-            button.setIcon(theme.icon(glyph))
-            button.setCheckable(True)
-            self.mode_buttons.addButton(button, index)
+        self.interaction_mode = QButtonGroup(self)
+        self.focus_mode_button = QPushButton("焦点选点")
+        self.focus_mode_button.setIcon(theme.icon("focus"))
+        self.focus_mode_button.setCheckable(True)
+        self.focus_mode_button.setChecked(True)
+        self.explore_button = QPushButton("自由探索 (WASD)")
+        self.explore_button.setIcon(theme.icon("explore", theme.TEAL))
+        self.explore_button.setCheckable(True)
+        self.explore_button.toggled.connect(self._toggle_explore)
+        for index, button in enumerate((self.focus_mode_button, self.explore_button)):
+            self.interaction_mode.addButton(button, index)
             tools.addWidget(button)
-        self.mode_buttons.button(0).setChecked(True)
-        self.mode_buttons.idClicked.connect(self.interaction_mode.setCurrentIndex)
-        self.interaction_mode.currentIndexChanged.connect(lambda i: self.mode_buttons.button(i).setChecked(True))
         self.quick_view = theme.DarkComboBox()
         self.quick_view.setAccessibleName("辅助视图")
         self.quick_view.setModel(self.view_selector.model())
@@ -964,11 +909,6 @@ class DeepSpaceWorkbench(QMainWindow):
         self.play_preview_button.clicked.connect(self._toggle_live_preview)
         actions.addWidget(self.play_preview_button)
         actions.addWidget(self.preview_button)
-        self.explore_button = QPushButton("WASD 自由探索")
-        self.explore_button.setIcon(theme.icon("explore", theme.TEAL))
-        self.explore_button.setCheckable(True)
-        self.explore_button.toggled.connect(self._toggle_explore)
-        actions.addWidget(self.explore_button)
         actions.addSpacing(4)
         timeline_column = QVBoxLayout()
         timeline_column.setContentsMargins(0, 0, 0, 2)
@@ -996,10 +936,10 @@ class DeepSpaceWorkbench(QMainWindow):
         self.explore_save = QPushButton("保存当前截图")
         self.explore_save.clicked.connect(self._explore_screenshot)
         controls.addWidget(self.explore_save)
-        exit_explore = QPushButton("退出探索")
-        exit_explore.setObjectName("primary")
-        exit_explore.clicked.connect(self.explore_button.click)
-        controls.addWidget(exit_explore)
+        self.explore_exit_button = QPushButton("退出探索")
+        self.explore_exit_button.setObjectName("primary")
+        self.explore_exit_button.clicked.connect(self._stop_explore)
+        controls.addWidget(self.explore_exit_button)
         self.explore_bar.hide()
         body.addWidget(self.explore_bar)
         self.progress_bar = QProgressBar()
@@ -1053,7 +993,7 @@ class DeepSpaceWorkbench(QMainWindow):
         return rail
 
     def _show_system_group(self, group: QWidget) -> None:
-        self._show_step(3)
+        self._show_step(2)
         self.export_scroll.ensureWidgetVisible(group, 0, 8)
         group.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
@@ -1092,27 +1032,16 @@ class DeepSpaceWorkbench(QMainWindow):
         heading.addWidget(self.step_title, 1)
         heading.addWidget(self.step_count)
         layout.addLayout(heading)
-        # Existing integrations address camera/export as tabs 1/2.
         self.control_tabs = QTabWidget()
         self.control_tabs.tabBar().hide()
-        self.scene_pages = QStackedWidget()
         material, material_layout = self._drawer_scroll()
-        sculpt, sculpt_layout = self._drawer_scroll()
         camera, camera_layout = self._drawer_scroll()
         self.export_scroll, export_layout = self._drawer_scroll()
-        self.scene_pages.addWidget(material)
-        self.scene_pages.addWidget(sculpt)
-        self.control_tabs.addTab(self.scene_pages, "场景与深度")
+        self.control_tabs.addTab(material, "素材与重建")
         self.control_tabs.addTab(camera, "运镜与调色")
         self.control_tabs.addTab(self.export_scroll, "导出与批量")
         layout.addWidget(self.control_tabs, 1)
         self._scene_controls(material_layout)
-        sculpt_layout.addWidget(self._sculpt_controls())
-        self.maps_button = QPushButton("导出中间图…")
-        self.maps_button.setToolTip("导出高清云层场景的无星图、恒星图、深度、厚度与尘埃掩膜")
-        self.maps_button.clicked.connect(self._export_maps)
-        sculpt_layout.addWidget(self.maps_button)
-        sculpt_layout.addStretch()
         self._camera_controls(camera_layout)
         self._export_controls(export_layout)
         self.quick_open.clicked.connect(self.open_project_button.click)
@@ -1133,22 +1062,14 @@ class DeepSpaceWorkbench(QMainWindow):
         return panel
 
     def _show_step(self, step: int) -> None:
-        if step < 2:
-            self.scene_pages.setCurrentIndex(step)
-        self.control_tabs.setCurrentIndex((0, 0, 1, 2)[step])
-        if step == 2:
-            self._control_tab_clicked(1)
+        self.control_tabs.setCurrentIndex(step)
         self._update_step_heading(step)
 
     def _update_step_heading(self, step: int) -> None:
         self.step_buttons.button(step).setChecked(True)
         self.step_title.setText(_STEPS[step][1])
-        self.step_count.setText(f"{step + 1:02} / 04")
+        self.step_count.setText(f"{step + 1:02} / 03")
         self.build_footer.setVisible(step == 0 or self._build_cancel is not None)
-
-    def _control_tab_clicked(self, index: int) -> None:
-        if index == 1 and self._job is None and self._explore_camera is None:
-            self.interaction_mode.setCurrentIndex(0)
 
     def _scene_controls(self, layout: QVBoxLayout) -> None:
         self.input_group = QGroupBox("素材输入")
@@ -1186,8 +1107,7 @@ class DeepSpaceWorkbench(QMainWindow):
         advanced.toggled.connect(layers_panel.setVisible)
         advanced.toggled.connect(lambda on: advanced.setIcon(theme.icon("down" if on else "right", size=12)))
         source.addWidget(layers_panel)
-        for kind, caption in (("starless", "无星图"), ("stars", "恒星图"),
-                              ("depth_map", "深度图"), ("thickness_map", "厚度图")):
+        for kind, caption in (("starless", "无星图"), ("stars", "恒星图")):
             row = QHBoxLayout()
             choose = QPushButton(f"{caption}…")
             label = QLabel("未选择")
@@ -1258,6 +1178,10 @@ class DeepSpaceWorkbench(QMainWindow):
         self.cloud_thickness_row = _slider_row(self.cloud_thickness, thickness_value)
         build.addRow("深度强度", self.depth_range_row)
         build.addRow("云层厚度", self.cloud_thickness_row)
+        self.cavity_mode = QCheckBox("电离空腔深度 (Cavity)")
+        self.cavity_mode.setToolTip("将发射或反射星云的明亮核心向后凹入，并抬升周围气体亮边")
+        self.cavity_mode.toggled.connect(self._cavity_changed)
+        build.addRow(self.cavity_mode)
         build.addRow("采样层数", self.depth_samples)
         build.addRow("模式", self.volume_mode)
         build.addRow("网格精度", self.grid_quality)
@@ -1278,15 +1202,12 @@ class DeepSpaceWorkbench(QMainWindow):
         self.camera_group = QGroupBox("镜头与焦点")
         camera = QFormLayout(self.camera_group)
         self.camera_mode = _combo([
+            ("星际飞船穿越 (starship_voyage)", "starship_voyage"),
             ("椭圆横掠 (elliptical)", "elliptical"),
             ("深邃直推 (push_in)", "push_in"),
-            ("孤立天体弧绕 (turntable)", "turntable"),
-            ("S 形滑翔 (s_glide)", "s_glide"),
-            ("双焦点巡航 (dual_focus)", "dual_focus"),
-            ("多焦点巡航 (multi_focus)", "multi_focus"),
             ("轻柔呼吸视差 (breathe)", "breathe"),
-            ("星际飞船穿越 (starship_voyage)", "starship_voyage"),
-        ])
+            ("多点巡航 (multi_focus)", "multi_focus"),
+        ], selected=1)
         default = TARGET_PROFILES["emission"]
         self.dolly = _slider(15, 60, round(default.dolly_fraction * 100))
         self.orbit = _slider(0, 30, round(default.orbit_deg))
@@ -1304,10 +1225,6 @@ class DeepSpaceWorkbench(QMainWindow):
         self.camera_mode.currentIndexChanged.connect(self._camera_mode_changed)
         self.reset_focus_button = QPushButton("重置自动焦点")
         self.reset_focus_button.clicked.connect(self._reset_focus)
-        self.pick_focus_button = QPushButton("选焦点 A")
-        self.pick_focus_button.setCheckable(True)
-        self.pick_focus_button.toggled.connect(self._focus_picker_changed)
-        self.pick_focus_button.hide()
         self.focus_hint = QLabel("点击预览图设置焦点")
         self.focus_hint.setObjectName("muted")
         camera.addRow("运镜", self.camera_mode)
@@ -1350,10 +1267,7 @@ class DeepSpaceWorkbench(QMainWindow):
         templates.setMenu(template_menu)
         template_row.addWidget(templates)
         camera.addRow("镜头模板", template_row)
-        focus_actions = QHBoxLayout()
-        focus_actions.addWidget(self.reset_focus_button)
-        focus_actions.addWidget(self.pick_focus_button)
-        camera.addRow(focus_actions)
+        camera.addRow(self.reset_focus_button)
         self.focus_hint.setWordWrap(True)
         camera.addRow(self.focus_hint)
         self.point_panel = QWidget()
@@ -1361,6 +1275,7 @@ class DeepSpaceWorkbench(QMainWindow):
         point_layout.setContentsMargins(0, 0, 0, 0)
         self.point_list = QListWidget()
         self.point_list.setAccessibleName("巡航兴趣点")
+        self.point_list.setToolTip("最多 6 个焦点，不足 2 个时自动补齐")
         self.point_list.currentRowChanged.connect(self._highlight_point)
         self.point_list.setFixedHeight(70)
         self.point_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1544,44 +1459,6 @@ class DeepSpaceWorkbench(QMainWindow):
         layout.addLayout(control)
         return group
 
-    def _sculpt_controls(self) -> QGroupBox:
-        self.sculpt_group = QGroupBox("深度与厚度雕刻")
-        sculpt = QFormLayout(self.sculpt_group)
-        sculpt.addRow("画布操作", self.interaction_mode)
-        sculpt.addRow("辅助视图", self.view_selector)
-        self.cavity_mode = QCheckBox("电离空腔深度 (Cavity)")
-        self.cavity_mode.setToolTip("将明亮的电离核心向后凹入，并抬升周围气体亮边")
-        self.cavity_mode.toggled.connect(self._cavity_changed)
-        sculpt.addRow(self.cavity_mode)
-        self.brush_action = _combo([
-            ("前推拉近 (+深度)", (1, 0)), ("后推拉远 (-深度)", (-1, 0)),
-            ("增厚云层 (+厚度)", (0, 1)), ("减薄云层 (-厚度)", (0, -1)),
-        ])
-        self.brush_radius = _slider(3, 25, 9)
-        self.brush_strength = _slider(5, 40, 16)
-        sculpt.addRow("操作", self.brush_action)
-        for caption, slider in (("笔刷半径", self.brush_radius), ("笔刷强度", self.brush_strength)):
-            label = QLabel(f"{slider.value() / 100:.2f}")
-            slider.setAccessibleName(caption)
-            slider.valueChanged.connect(lambda value, label=label: label.setText(f"{value / 100:.2f}"))
-            sculpt.addRow(caption, _slider_row(slider, label))
-        self.brush_radius.valueChanged.connect(self._brush_radius_changed)
-        history = QHBoxLayout()
-        self.undo_button = QPushButton("撤销")
-        self.redo_button = QPushButton("重做")
-        self.clear_brush_button = QPushButton("清空笔刷")
-        self.undo_button.clicked.connect(lambda: self._move_brush_history(-1))
-        self.redo_button.clicked.connect(lambda: self._move_brush_history(1))
-        self.clear_brush_button.clicked.connect(lambda: self._record_brush_state(()))
-        for button in (self.undo_button, self.redo_button, self.clear_brush_button):
-            history.addWidget(button)
-        sculpt.addRow(history)
-        self.apply_sculpt_button = QPushButton("应用雕刻")
-        self.apply_sculpt_button.setObjectName("primary")
-        self.apply_sculpt_button.clicked.connect(self._request_sculpt)
-        sculpt.addRow(self.apply_sculpt_button)
-        return self.sculpt_group
-
     def _scene_config(self) -> VolumeSceneConfig | None:
         if self.sample_path is None:
             return None
@@ -1592,8 +1469,8 @@ class DeepSpaceWorkbench(QMainWindow):
         return replace(
             self._scene_defaults, sample_path=self.sample_path or self._scene_defaults.sample_path,
             starless_path=self.starless_path, astrometry_hint=self.astrometry_hint.text().strip() or None,
-            depth_map_path=self.depth_map_path if self.engine.currentData() == "hd_cloud" else None,
-            thickness_map_path=self.thickness_map_path if self.engine.currentData() == "hd_cloud" else None,
+            depth_map_path=self._scene_defaults.depth_map_path if self.engine.currentData() == "hd_cloud" else None,
+            thickness_map_path=self._scene_defaults.thickness_map_path if self.engine.currentData() == "hd_cloud" else None,
             stars_path=self.stars_path, engine=self.engine.currentData(), volume_mode=self.volume_mode.currentData(),
             grid_long_edge=edge, depth_slices=depth, use_gaia=self.use_gaia.isChecked(),
             depth_range=self.depth_range.value() / 100, cloud_thickness=self.cloud_thickness.value() / 100,
@@ -1603,7 +1480,7 @@ class DeepSpaceWorkbench(QMainWindow):
 
     def _engine_changed(self) -> None:
         hd = self.engine.currentData() == "hd_cloud"
-        for widget in (self.depth_range_row, self.cloud_thickness_row, self.depth_samples):
+        for widget in (self.depth_range_row, self.cloud_thickness_row, self.cavity_mode, self.depth_samples):
             self.build_form.setRowVisible(widget, hd)
         for widget in (self.volume_mode, self.grid_quality):
             self.build_form.setRowVisible(widget, not hd)
@@ -1616,7 +1493,7 @@ class DeepSpaceWorkbench(QMainWindow):
             camera_mode=self.camera_mode.currentData(), dolly_fraction=self.dolly.value() / 100,
             orbit_deg=self.orbit.value(), focus_xy=self._manual_focus, duration_sec=self._durations[self.duration.value()],
             fps=self._fps, output_width=self.output_width.currentData(), out_dir=self._output_dir,
-            focus_b_xy=self._manual_focus_b, aspect_preset=self._aspect_value(), focus_points=self._focus_points,
+            aspect_preset=self._aspect_value(), focus_points=self._focus_points,
             focus_arc_bows=self._focus_arc_bows,
             also_export_1080p=self.also_export_1080p.isChecked(),
             post_process=self._post_process(),
@@ -1660,7 +1537,7 @@ class DeepSpaceWorkbench(QMainWindow):
         self.depth_range.setValue(round(preset.depth_range * 100))
         self.cloud_thickness.setValue(round(preset.cloud_thickness * 100))
         _select_data(self.depth_samples, preset.depth_samples)
-        _select_data(self.camera_mode, preset.camera_mode)
+        self._select_camera_mode(preset.camera_mode)
         self.dolly.setValue(round(preset.dolly_fraction * 100))
         self.orbit.setValue(round(preset.orbit_deg))
         self._set_duration(preset.duration_sec)
@@ -1707,15 +1584,12 @@ class DeepSpaceWorkbench(QMainWindow):
             self._request_preview()
 
     def _save_snapshot(self, slot: str) -> None:
-        self._finish_stroke()
         cfg = self._scene_settings()
         scene = self.scene if self._built_cfg == cfg else None
         fraction = self._timeline_fraction()
         preview = self._camera_preview if scene and self._preview_settings == (self._preview_config(), fraction) else None
         snapshot = self._snapshots[slot] = _TuningSnapshot(
-            cfg, self._camera_config(), tuple(self._edit_history), self._edit_index, self._applied_edits,
-            (self.brush_action.currentIndex(), self.brush_radius.value(), self.brush_strength.value()),
-            self.interaction_mode.currentIndex(), self.view_selector.currentIndex(), self.pick_focus_button.isChecked(),
+            cfg, self._camera_config(), self.view_selector.currentIndex(),
             fraction, self._angles.copy(), self.preset_combo.currentData(), scene, preview,
         )
         self._active_snapshot = slot
@@ -1732,10 +1606,9 @@ class DeepSpaceWorkbench(QMainWindow):
         slot = "B" if self._active_snapshot == "A" else "A"
         snapshot = self._snapshots[slot]
         scene = snapshot.scene
-        if scene is None and self._built_cfg == snapshot.scene_config and self._applied_edits == snapshot.applied_edits:
+        if scene is None and self._built_cfg == snapshot.scene_config:
             scene = self.scene
         needs_build = self.scene is not None and scene is None
-        self._finish_stroke()
         self._restoring_snapshot = True
         try:
             self._restore_scene_settings(snapshot.scene_config)
@@ -1743,13 +1616,6 @@ class DeepSpaceWorkbench(QMainWindow):
             self._angles = snapshot.angles.copy()
             preset = snapshot.preset if self.preset_combo.findData(snapshot.preset) >= 0 else "target_default"
             _select_data(self.preset_combo, preset)
-            self._edit_history, self._edit_index = list(snapshot.brush_history), snapshot.brush_index
-            self._applied_edits = snapshot.applied_edits
-            action, radius, strength = snapshot.brush_controls
-            self.brush_action.setCurrentIndex(action)
-            self.brush_radius.setValue(radius)
-            self.brush_strength.setValue(strength)
-            self.pick_focus_button.setChecked(snapshot.pick_focus_b)
             self.timeline.setValue(round(snapshot.timeline_fraction * self.timeline.maximum()))
             if self.scene is not scene:
                 self._live_cache = None
@@ -1762,7 +1628,6 @@ class DeepSpaceWorkbench(QMainWindow):
             self._restoring_snapshot = False
         self._active_snapshot = slot
         self.snapshot_status.setText(f"当前方案 {slot}")
-        self._sync_brush_overlay()
         self._sync_actions()
         self._update_focus_status()
         self._refresh_canvas()
@@ -1771,25 +1636,27 @@ class DeepSpaceWorkbench(QMainWindow):
 
     def _prepare_snapshot(self, snapshot: _TuningSnapshot, scene: PreparedVolumeScene | None) -> None:
         needs_preview = (
-            snapshot.timeline_fraction > 0 and snapshot.preview is None and snapshot.interaction == snapshot.view == 0
+            snapshot.timeline_fraction > 0 and snapshot.preview is None and snapshot.view == 0
         )
         if scene is not None and not needs_preview:
             return
         camera = self._preview_config()
 
+        cancel = Event()
+
         def compare(progress: Progress) -> tuple[PreparedVolumeScene, tuple[np.ndarray, CameraPose] | None]:
             prepared = scene
             if prepared is None:
-                edits = snapshot.applied_edits if snapshot.scene_config.engine == "hd_cloud" else ()
-                prepared = prepare_volume_scene(replace(snapshot.scene_config, local_edits=edits), on_progress=progress)
-            preview = _render_preview_with_pose(prepared, camera, snapshot.timeline_fraction) if needs_preview else None
+                prepared = self._prepare_scene(snapshot.scene_config, progress, cancel)
+            preview = (_render_preview_with_pose(prepared, camera, snapshot.timeline_fraction, cancel_event=cancel)
+                       if needs_preview else None)
             return prepared, preview
 
-        self._start_job(compare, partial(self._snapshot_ready, snapshot), f"准备方案 {self._active_snapshot} 预览")
+        self._start_job(compare, partial(self._snapshot_ready, snapshot), f"准备方案 {self._active_snapshot} 预览",
+                        cancel_event=cancel)
 
     def _restore_canvas_mode(self, snapshot: _TuningSnapshot) -> None:
         hd = self.scene is not None and self.scene.engine == "hd_cloud"
-        self.interaction_mode.setCurrentIndex(snapshot.interaction if hd else 0)
         self.view_selector.setCurrentIndex(snapshot.view if hd else 0)
 
     def _snapshot_ready(
@@ -1867,28 +1734,23 @@ class DeepSpaceWorkbench(QMainWindow):
         cfg = self._scene_config()
         ready = self.scene is not None and self._built_cfg == cfg
         hd_ready = ready and self.scene.engine == "hd_cloud"
-        self.interaction_mode.model().item(1).setEnabled(hd_ready)
         if not hd_ready:
-            self.interaction_mode.setCurrentIndex(0)
             self.view_selector.setCurrentIndex(0)
-        self.interaction_mode.setEnabled(idle and hd_ready and not exploring)
         self.view_selector.setEnabled(idle and hd_ready and not exploring)
-        sculpt_ready = self.scene is not None and self._built_cfg is not None and cfg is not None and (
-            self.scene.engine == "hd_cloud" and self._built_cfg == replace(cfg, cavity_mode=self._built_cfg.cavity_mode)
-        )
-        self.sculpt_group.setEnabled(idle and sculpt_ready and not exploring)
-        self.cavity_mode.setEnabled(sculpt_ready and self.scene.depth_input is None
-                                   and self.scene.depth_config.preset in ("emission", "reflection"))
-        self.mode_buttons.button(0).setEnabled(idle and not exploring)
-        self.mode_buttons.button(1).setEnabled(self.interaction_mode.isEnabled())
         self.quick_view.setEnabled(self.view_selector.isEnabled())
+        target = self.target_type.currentData()
+        if target == "auto":
+            target = self._detected_target
+        self.cavity_mode.setEnabled(
+            self.engine.currentData() == "hd_cloud" and self._scene_defaults.depth_map_path is None
+            and target in (None, "emission", "reflection")
+        )
+        self.focus_mode_button.setEnabled(idle)
         self.hardware_group.setEnabled(idle)
-        self.maps_button.setEnabled(idle and hd_ready)
-        self.clean_cache_button.setEnabled(idle and not self._retiring_builds)
+        self.clean_cache_button.setEnabled(idle and not self._retiring_jobs)
         self.restore_session_button.setEnabled(idle)
         for kind, button in self._layer_clear_buttons.items():
             button.setEnabled(getattr(self, f"{kind}_path") is not None)
-        self._sync_brush_actions()
         self._sync_live_actions()
         self.build_button.setEnabled(idle and self.sample_path is not None)
         self.build_button.setVisible(self._build_cancel is None)
@@ -1898,7 +1760,6 @@ class DeepSpaceWorkbench(QMainWindow):
         self.clear_source_button.setEnabled(idle and self.sample_path is not None)
         self.save_project_button.setEnabled(idle and self.sample_path is not None)
         self.reset_focus_button.setEnabled(idle and self.sample_path is not None)
-        self.pick_focus_button.setEnabled(idle and self.sample_path is not None)
         self.export_button.setEnabled(idle and ready)
         self.web_export_button.setEnabled(idle and hd_ready and self.camera_mode.currentData() != "starship_voyage")
         for quick, action in ((self.quick_save, self.save_project_button), (self.quick_open, self.open_project_button),
@@ -1923,48 +1784,38 @@ class DeepSpaceWorkbench(QMainWindow):
         elif self.scene is not None:
             self.statusBar().showMessage("场景已就绪")
 
+    def _select_camera_mode(self, mode: str) -> None:
+        if mode == "dual_focus":
+            mode = "multi_focus"
+        index = self.camera_mode.findData(mode)
+        self.camera_mode.setCurrentIndex(index if index >= 0 else self.camera_mode.findData("elliptical"))
+
     def _sync_orbit_slider(self) -> None:
-        camera_mode = self.camera_mode.currentData()
-        mode = self.engine.currentData() if camera_mode == "turntable" else "arc"
-        if camera_mode == "starship_voyage":
-            mode = camera_mode
+        mode = "starship_voyage" if self.camera_mode.currentData() == "starship_voyage" else "arc"
         if mode != self._angle_mode:
             self._angles[self._angle_mode] = self.orbit.value()
             self._angle_mode = mode
-            ranges = {"arc": (0, 30), "hd_cloud": (4, 28), "volume_r5": (180, 360),
-                      "starship_voyage": STARSHIP_ORBIT_RANGE}
-            self.orbit.setRange(*ranges[mode])
+            self.orbit.setRange(*(STARSHIP_ORBIT_RANGE if mode == "starship_voyage" else (0, 30)))
             self.orbit.setValue(self._angles[mode])
 
     def _camera_mode_changed(self) -> None:
         self._stop_live_preview()
         mode = self.camera_mode.currentData()
         self._sync_orbit_slider()
-        dual = mode == "dual_focus"
         multi = mode == "multi_focus"
         starship = mode == "starship_voyage"
         self.dolly.setEnabled(not starship)
         self.preview.multi_focus = multi
         self.point_panel.setVisible(multi)
-        self.reset_arc_button.setVisible(dual or multi)
+        self.reset_arc_button.setVisible(multi)
         self.reset_focus_button.setVisible(not multi)
-        self.preview.dual_focus = dual
-        self.pick_focus_button.setVisible(dual)
-        self.pick_focus_button.setChecked(False)
-        self.focus_hint.setText("左键选 A，右键选 B；拖动焦点或圆柄调节路径" if dual else "点击预览图设置焦点")
-        if multi:
-            self.focus_hint.setText("点击添加焦点，拖动焦点或圆柄调节路径")
-            self.point_list.setToolTip("最多 6 个焦点，不足 2 个时自动补齐")
-        phases = {"starship_voyage": "逼近 → 掠飞 → 滑出", "multi_focus": "依次巡航", "dual_focus": "A → B"}
+        self.focus_hint.setText("点击添加焦点，拖动焦点或圆柄调节路径" if multi else "点击预览图设置焦点")
+        phases = {"starship_voyage": "逼近 → 掠飞 → 滑出", "multi_focus": "依次巡航"}
         self.timeline_middle.setText(phases.get(mode, "镜头中段"))
         self.timeline_middle.setVisible(starship)
         self._update_timeline_label()
         self._sync_actions()
         self._update_focus_status()
-
-    def _focus_picker_changed(self, pick_b: bool) -> None:
-        self.preview.pick_focus_b = pick_b
-        self.pick_focus_button.setText("选焦点 B" if pick_b else "选焦点 A")
 
     def _save_project(self) -> None:
         cfg = self._scene_config()
@@ -1978,8 +1829,7 @@ class DeepSpaceWorkbench(QMainWindow):
             return
         if not selected.lower().endswith(".ds3d.json"):
             selected += ".ds3d.json"
-        self._finish_stroke()
-        state = ProjectState(replace(cfg, local_edits=self.local_edits), self._camera_config())
+        state = ProjectState(cfg, self._camera_config())
         try:
             self._project_path = save_project(selected, state)
         except (OSError, ValueError) as exc:
@@ -2008,9 +1858,6 @@ class DeepSpaceWorkbench(QMainWindow):
         scene, camera = state.scene_config, state.camera_config
         self._source_loaded(scene.sample_path, rgb, apply_profile=False)
         self._restore_scene_settings(scene)
-        self._edit_history, self._edit_index = [scene.local_edits], 0
-        self._applied_edits = scene.local_edits
-        self._sync_brush_overlay()
         self._durations = _DURATIONS
         self._restore_camera_settings(camera)
         if path.parent == self._cache_root / "autosave":
@@ -2022,7 +1869,7 @@ class DeepSpaceWorkbench(QMainWindow):
         self.statusBar().showMessage(f"已打开工程 · {path.name}")
 
     def _restore_scene_settings(self, scene: VolumeSceneConfig) -> None:
-        self._scene_defaults = replace(scene, local_edits=())
+        self._scene_defaults = scene
         with QSignalBlocker(self.cavity_mode):
             self.cavity_mode.setChecked(scene.cavity_mode)
         with QSignalBlocker(self.target_type):
@@ -2031,8 +1878,6 @@ class DeepSpaceWorkbench(QMainWindow):
         _select_data(self.preset_combo, "target_default")
         self._set_layer_path("starless", scene.starless_path)
         self._set_layer_path("stars", scene.stars_path)
-        self._set_layer_path("depth_map", scene.depth_map_path)
-        self._set_layer_path("thickness_map", scene.thickness_map_path)
         self.astrometry_hint.setText(scene.astrometry_hint or "")
         _select_data(self.engine, scene.engine)
         _select_data(self.volume_mode, scene.volume_mode)
@@ -2044,13 +1889,16 @@ class DeepSpaceWorkbench(QMainWindow):
         self.use_gaia.setChecked(scene.use_gaia)
 
     def _restore_camera_settings(self, camera: CameraExportConfig) -> None:
-        _select_data(self.camera_mode, camera.camera_mode)
+        self._select_camera_mode(camera.camera_mode)
         self.dolly.setValue(round(camera.dolly_fraction * 100))
         angle = round(STARSHIP_SWEEP_DEG if camera.orbit_deg is None else camera.orbit_deg)
-        self.orbit.setValue(22 if self._angle_mode == "hd_cloud" and angle > 28 else angle)
-        self._manual_focus, self._manual_focus_b = camera.focus_xy, camera.focus_b_xy
+        self.orbit.setValue(angle)
+        self._manual_focus = camera.focus_xy
         self._focus_arc_bows = camera.focus_arc_bows
-        self._set_focus_points(camera.focus_points)
+        points = camera.focus_points
+        if camera.camera_mode == "dual_focus":
+            points = tuple(dict.fromkeys(p for p in (camera.focus_xy, camera.focus_b_xy) if p is not None))
+        self._set_focus_points(points)
         self._fps = camera.fps
         self._set_duration(camera.duration_sec)
         if camera.aspect_preset in ASPECT_PRESETS:
@@ -2168,8 +2016,6 @@ class DeepSpaceWorkbench(QMainWindow):
             start = start.parent
         selected, _ = QFileDialog.getOpenFileName(self, f"选择{caption}", str(start), _IMAGE_FILTER)
         if selected:
-            if kind in ("depth_map", "thickness_map"):
-                _select_data(self.engine, "hd_cloud")
             self._set_layer_path(kind, Path(selected))
 
     def _set_layer_path(self, kind: str, path: Path | None) -> None:
@@ -2192,8 +2038,6 @@ class DeepSpaceWorkbench(QMainWindow):
         if self.sample_path is not None:
             self._autosave()
         if self.sample_path is not None or path is None:
-            self._set_layer_path("depth_map", None)
-            self._set_layer_path("thickness_map", None)
             self.astrometry_hint.clear()
         self.sample_path = path
         self._refresh_recovery()
@@ -2205,17 +2049,13 @@ class DeepSpaceWorkbench(QMainWindow):
         self._scene_defaults = VolumeSceneConfig(path or Path(), discover_sample_layers=False)
         with QSignalBlocker(self.cavity_mode):
             self.cavity_mode.setChecked(False)
-        self.scene = self._built_cfg = self._manual_focus = self._manual_focus_b = None
+        self.scene = self._built_cfg = self._manual_focus = None
         self._focus_arc_bows = ()
         self._set_focus_points(())
         self._camera_preview = None
         self._source_preview = rgb
-        self._edit_history, self._edit_index, self._applied_edits = [()], 0, ()
-        self._stroke.clear()
         self._set_layer_path("starless", starless)
         self._set_layer_path("stars", stars)
-        self._sync_brush_overlay()
-        self.pick_focus_button.setChecked(False)
         self._input_aspect = rgb.shape[1] / rgb.shape[0] if rgb is not None else 1.0
         if apply_profile and path is not None:
             self._target_type_changed()
@@ -2237,66 +2077,7 @@ class DeepSpaceWorkbench(QMainWindow):
 
     @property
     def local_edits(self) -> tuple[LocalEdit, ...]:
-        return self._edit_history[self._edit_index]
-
-    def _interaction_changed(self) -> None:
-        self._finish_stroke()
-        self.preview.brush_mode = self.interaction_mode.currentData() == "brush"
-        self.preview._brush_hover = None
-        self._refresh_canvas()
-
-    def _brush_radius_changed(self, value: int) -> None:
-        self.preview.brush_radius = value / 100
-        self.preview.update()
-
-    def _start_stroke(self, x: float, y: float) -> None:
-        depth, thickness = self.brush_action.currentData()
-        strength = self.brush_strength.value() / 100
-        self._stroke = [LocalEdit(x, y, self.preview.brush_radius, strength * depth, strength * thickness)]
-        self._sync_brush_overlay()
-
-    def _extend_stroke(self, x: float, y: float) -> None:
-        if not self._stroke:
-            return
-        last = self._stroke[-1]
-        rect = self.preview.image_rect()
-        dx, dy = x - last.cx, y - last.cy
-        distance = math.hypot(dx * rect.width(), dy * rect.height())
-        step = 0.35 * last.radius * min(rect.width(), rect.height())
-        if distance < step:
-            return
-        for index in range(1, int(distance / step) + 1):
-            fraction = index * step / distance
-            self._stroke.append(replace(last, cx=last.cx + dx * fraction, cy=last.cy + dy * fraction))
-        self._sync_brush_overlay()
-
-    def _finish_stroke(self) -> None:
-        if self._stroke:
-            edits = self.local_edits + tuple(self._stroke)
-            self._stroke.clear()
-            self._record_brush_state(edits)
-
-    def _move_brush_history(self, direction: int) -> None:
-        self._edit_index += direction
-        self._schedule_autosave()
-        self._sync_brush_overlay()
-
-    def _record_brush_state(self, edits: tuple[LocalEdit, ...]) -> None:
-        self._edit_history[self._edit_index + 1:] = [edits]
-        self._move_brush_history(1)
-
-    def _sync_brush_overlay(self) -> None:
-        self._stop_live_preview()
-        self.preview.brush_edits = self.local_edits + tuple(self._stroke)
-        self.preview.update()
-        self._sync_brush_actions()
-
-    def _sync_brush_actions(self) -> None:
-        idle = not self._stroke
-        self.undo_button.setEnabled(idle and self._edit_index > 0)
-        self.redo_button.setEnabled(idle and self._edit_index < len(self._edit_history) - 1)
-        self.clear_brush_button.setEnabled(idle and bool(self.local_edits))
-        self.apply_sculpt_button.setEnabled(idle and self.local_edits != self._applied_edits)
+        return self._scene_defaults.local_edits
 
     def _set_focus_points(self, points, selected: int = -1) -> None:
         self._focus_points = tuple(points)
@@ -2336,10 +2117,8 @@ class DeepSpaceWorkbench(QMainWindow):
             # Dragging an automatically supplied stop makes the displayed itinerary explicit.
             self._set_focus_points(self.preview.focus_points, index)
             self._update_focus_status()
-        elif index == 0:
-            self._pick_focus(x, y)
         else:
-            self._pick_focus_b(x, y)
+            self._pick_focus(x, y)
 
     def _set_arc_bows(self, bows: tuple[float, ...]) -> None:
         self._stop_live_preview()
@@ -2360,15 +2139,9 @@ class DeepSpaceWorkbench(QMainWindow):
         if self.dof_strength.value():
             self._refresh_canvas()
 
-    def _pick_focus_b(self, x: float, y: float) -> None:
-        self._stop_live_preview()
-        self._manual_focus_b = (x, y)
-        self._update_focus_status()
-
     def _reset_focus(self) -> None:
         self._stop_live_preview()
-        self._manual_focus = self._manual_focus_b = None
-        self.pick_focus_button.setChecked(False)
+        self._manual_focus = None
         if self.scene is not None:
             self._camera_preview = None
             self._refresh_canvas()
@@ -2380,17 +2153,10 @@ class DeepSpaceWorkbench(QMainWindow):
         self.preview.focus_arc_bows = self._focus_arc_bows
         self._refresh_route()
         focus = self._manual_focus
-        focus_b = self._manual_focus_b
         if focus is None and self.scene is not None:
             focus = self.scene.default_camera_focus(self.camera_mode.currentData())
-        if focus_b is None and self.scene is not None:
-            focus_b = self.scene.auto_focus_b_xy
         self.preview.set_focus(focus)
-        self.preview.set_focus_b(focus_b if self.preview.dual_focus else None)
         coords = "—" if focus is None else f"({focus[0]:.3f}, {focus[1]:.3f})"
-        if self.preview.dual_focus:
-            coords_b = "—" if focus_b is None else f"({focus_b[0]:.3f}, {focus_b[1]:.3f})"
-            coords = f"A {coords}  ·  B {coords_b}"
         if self.preview.multi_focus:
             points = self._focus_points
             if self.scene is not None:
@@ -2427,28 +2193,26 @@ class DeepSpaceWorkbench(QMainWindow):
         cfg = self._scene_config()
         if cfg is not None and self._job is None:
             cancel = self._build_cancel = Event()
-            edits = self._applied_edits if cfg.engine == "hd_cloud" else ()
+            self._start_job(partial(self._prepare_scene, cfg, cancel=cancel), partial(self._scene_built, cfg),
+                            "构建 3D 场景", cancel_event=cancel)
 
-            def build(progress: Progress) -> PreparedVolumeScene:
-                # A cancelled native image operation can still be unwinding.
-                # Serialize builds so rapid retries do not duplicate its memory.
-                while not cancel.is_set():
-                    if self._build_lock.acquire(timeout=0.1):
-                        try:
-                            return prepare_volume_scene(replace(cfg, local_edits=edits), progress, cancel)
-                        finally:
-                            self._build_lock.release()
-                raise CancelledError
-
-            self._start_job(build, partial(self._scene_built, cfg), "构建 3D 场景")
+    def _prepare_scene(self, cfg: VolumeSceneConfig, progress: Progress, cancel: Event) -> PreparedVolumeScene:
+        # A native image operation can still be unwinding after the UI
+        # returns to idle. Serialize builds to keep retries within budget.
+        check_cancelled(cancel)
+        while not self._build_lock.acquire(timeout=0.05):
+            check_cancelled(cancel)
+        try:
+            check_cancelled(cancel)
+            return prepare_volume_scene(cfg, progress, cancel)
+        finally:
+            self._build_lock.release()
 
     def _cancel_build(self) -> None:
-        if self._build_cancel is not None and self._job is not None:
+        if self._build_cancel is not None:
             self._build_cancel.set()
-            self._retiring_builds.add(self._job)
+            self._retire_job()
             self._build_cancel = None
-            self._receive_result = None
-            self._job = None
             self.progress_bar.setRange(0, 1)
             self.progress_bar.setValue(0)
             self.statusBar().showMessage("已取消构建")
@@ -2460,9 +2224,6 @@ class DeepSpaceWorkbench(QMainWindow):
         if self._manual_focus is not None:
             x, y = self._manual_focus
             self._manual_focus = (x * scale, y)
-        if self._manual_focus_b is not None:
-            x, y = self._manual_focus_b
-            self._manual_focus_b = (x * scale, y)
         self._set_focus_points(tuple((x * scale, y) for x, y in self._focus_points))
         self._input_aspect = scene.aspect
         self._update_crop_overlay()
@@ -2483,15 +2244,15 @@ class DeepSpaceWorkbench(QMainWindow):
         self._stop_live_preview()
         scene, cfg, t = self.scene, self._preview_config(), self._timeline_fraction()
         if scene is not None:
+            cancel = Event()
             self._start_job(
-                lambda _: _render_preview_with_pose(scene, cfg, t),
-                partial(self._preview_ready, t), "渲染预览帧",
+                lambda _: _render_preview_with_pose(scene, cfg, t, cancel_event=cancel),
+                partial(self._preview_ready, t), "渲染预览帧", cancel_event=cancel,
             )
 
     def _preview_ready(self, t: float, result: tuple[np.ndarray, CameraPose]) -> None:
         self._camera_preview = result
         self._preview_settings = (self._preview_config(), t)
-        self.interaction_mode.setCurrentIndex(0)
         if self.view_selector.currentData() != "camera_route":
             self.view_selector.setCurrentIndex(0)
         self._refresh_canvas()
@@ -2514,7 +2275,7 @@ class DeepSpaceWorkbench(QMainWindow):
         if scene is not None and view not in ("preview", "camera_route") and scene.engine == "hd_cloud":
             frame = render_auxiliary_view(scene, view)
         else:
-            if self._camera_preview is not None and (not self.preview.brush_mode or self._camera_preview[1] is None):
+            if self._camera_preview is not None:
                 frame, pose = self._camera_preview
             else:
                 frame = scene.reference_preview if scene is not None else self._source_preview
@@ -2522,7 +2283,7 @@ class DeepSpaceWorkbench(QMainWindow):
             if grade.dof_strength:
                 mode = self.camera_mode.currentData()
                 focus = self._manual_focus or (scene.default_camera_focus(mode) if scene is not None else (0.0, 0.0))
-                if pose is not None and (self.preview.dual_focus or self.preview.multi_focus):
+                if pose is not None and self.preview.multi_focus:
                     focus = pose.target[:2]
                 frame = apply_post_process(frame, grade, focus_uv=_project_focus_uv(
                     focus, frame.shape[1] / frame.shape[0], pose,
@@ -2542,7 +2303,6 @@ class DeepSpaceWorkbench(QMainWindow):
             self._stop_explore()
             return
         self._stop_live_preview()
-        self._finish_stroke()
         scene = self.scene
         try:
             if self._job is not None or scene is None or self._built_cfg != self._scene_config():
@@ -2562,7 +2322,6 @@ class DeepSpaceWorkbench(QMainWindow):
             self.transport.hide()
             self.canvas_tools.hide()
             self.explore_bar.show()
-            self.explore_button.setText("退出探索")
             self.preview.installEventFilter(self)
             self._sync_actions()
             self.preview.setFocus()
@@ -2584,8 +2343,7 @@ class DeepSpaceWorkbench(QMainWindow):
         self.preview.show_guides = True
         self.explore_bar.hide()
         with QSignalBlocker(self.explore_button):
-            self.explore_button.setChecked(False)
-        self.explore_button.setText("WASD 自由探索")
+            self.focus_mode_button.setChecked(True)
         self.transport.show()
         self.canvas_tools.show()
         self._sync_actions()
@@ -2766,7 +2524,6 @@ class DeepSpaceWorkbench(QMainWindow):
         cancel = self._live_cancel = Event()
         input_aspect = self._input_aspect
         preview_width = self.preview_width.currentData()
-        edits = self._applied_edits if cfg.engine == "hd_cloud" else ()
 
         def render(progress: Progress) -> _LivePreview | None:
             prepared, view = scene, camera
@@ -2774,25 +2531,23 @@ class DeepSpaceWorkbench(QMainWindow):
                 return None
             if prepared is None:
                 try:
-                    prepared = prepare_volume_scene(replace(cfg, local_edits=edits), on_progress=progress,
-                                                    cancel_event=cancel)
+                    prepared = self._prepare_scene(cfg, progress, cancel)
                 except CancelledError:
                     return None
                 scale = prepared.aspect / input_aspect
-                a, b = camera.focus_xy, camera.focus_b_xy
+                focus = camera.focus_xy
                 view = replace(
-                    camera, focus_xy=(a[0] * scale, a[1]) if a is not None else None,
-                    focus_b_xy=(b[0] * scale, b[1]) if b is not None else None,
+                    camera, focus_xy=(focus[0] * scale, focus[1]) if focus is not None else None,
                     focus_points=tuple((x * scale, y) for x, y in camera.focus_points),
                 )
             frames, fps = render_preview_sequence(prepared, view, preview_width=preview_width,
                                                 on_progress=progress, cancel_event=cancel)
             return _LivePreview(prepared, view, frames, fps) if frames else None
 
-        self._start_job(render, partial(self._live_preview_ready, cfg, cancel), "准备动态预览")
+        self._start_job(render, partial(self._live_preview_ready, cfg, cancel), "准备动态预览", cancel_event=cancel)
 
     def _live_preview_ready(self, cfg: VolumeSceneConfig, cancel: Event, result: _LivePreview | None) -> None:
-        if result is None or cancel.is_set():
+        if result is None or cancel is not self._live_cancel or cancel.is_set():
             return
         self._live_cancel = None
         if self.scene is not result.scene:
@@ -2801,7 +2556,6 @@ class DeepSpaceWorkbench(QMainWindow):
         self._play_live_preview(result)
 
     def _play_live_preview(self, cache: _LivePreview) -> None:
-        self.interaction_mode.setCurrentIndex(0)
         self.view_selector.setCurrentIndex(0)
         self.preview.show_guides = False
         self._live_start_timeline = self.timeline.value()
@@ -2825,12 +2579,18 @@ class DeepSpaceWorkbench(QMainWindow):
         self._live_timer.start(max(1, math.ceil(1000 * (deadline - monotonic()))))
 
     def _stop_live_preview(self, *, restore_canvas: bool = True, restore_timeline: bool = True) -> None:
-        if self._live_cancel is not None and not self._live_cancel.is_set():
+        rendering = self._live_cancel is not None
+        playing = self._live_timer.isActive()
+        if not (rendering or playing):
+            return
+        if rendering:
             self._live_cancel.set()
-            self._sync_live_actions()
-            self.statusBar().showMessage("正在停止动态预览")
-        if self._live_timer.isActive():
-            self._live_timer.stop()
+            self._retire_job()
+            self._live_cancel = None
+            self.progress_bar.setRange(0, 1)
+            self.progress_bar.setValue(0)
+        self._live_timer.stop()
+        if playing:
             self.preview.show_guides = True
             if restore_timeline:
                 with QSignalBlocker(self.timeline):
@@ -2838,54 +2598,33 @@ class DeepSpaceWorkbench(QMainWindow):
                 self._update_timeline_label()
             if restore_canvas:
                 self._refresh_canvas()
-            self._sync_live_actions()
+        if not self._closing:
+            self._sync_actions()
             self.statusBar().showMessage("已停止动态预览")
 
     def _cavity_changed(self) -> None:
-        self._request_sculpt()
-        self._schedule_autosave()
-
-    def _request_sculpt(self) -> None:
-        scene = self.scene
-        edits = self.local_edits
-        cfg = self._scene_config()
-        if scene is None or cfg is None or self._built_cfg is None:
+        view = self.view_selector.currentIndex()
+        self._build_settings_changed()
+        scene, cfg, built = self.scene, self._scene_config(), self._built_cfg
+        if (self._job is not None or self._restoring_snapshot or scene is None or scene.engine != "hd_cloud"
+                or cfg is None or built is None
+                or cfg.cavity_mode == built.cavity_mode or built != replace(cfg, cavity_mode=built.cavity_mode)):
             return
-        cavity_changed = cfg.cavity_mode != self._built_cfg.cavity_mode
-        if (self._built_cfg != replace(cfg, cavity_mode=self._built_cfg.cavity_mode)
-                or (edits == self._applied_edits and not cavity_changed)):
-            return
-        camera = self._preview_config()
-        image_aligned = self.preview.brush_mode or self._camera_preview is None or self._camera_preview[1] is None
-        t = 0.0 if image_aligned else self._timeline_fraction()
-        if image_aligned:
-            camera = replace(camera, aspect_preset="original")
 
-        def sculpt(_: Progress):
-            updated = apply_local_edits_to_scene(scene, edits, cavity_mode=cfg.cavity_mode)
-            try:
-                frame, pose = _render_preview_with_pose(updated, camera, t)
-            except Exception as exc:
-                return updated, None, str(exc) or type(exc).__name__
-            return updated, (frame, None if image_aligned else pose), ""
+        def update(_: Progress) -> PreparedVolumeScene:
+            return apply_local_edits_to_scene(scene, cfg.local_edits, cavity_mode=cfg.cavity_mode)
 
-        self._start_job(sculpt, partial(self._sculpt_ready, cfg, edits), "应用雕刻")
+        def ready(updated: PreparedVolumeScene) -> None:
+            self.scene, self._built_cfg = updated, cfg
+            self._live_cache = self._camera_preview = self._preview_settings = None
+            with QSignalBlocker(self.view_selector), QSignalBlocker(self.quick_view):
+                self.view_selector.setCurrentIndex(view)
+                self.quick_view.setCurrentIndex(view)
+            self._refresh_canvas()
+            self._update_focus_status()
+            self.statusBar().showMessage(f"电离空腔深度已更新 · {updated.build_volume_sec:.1f}s")
 
-    def _sculpt_ready(
-        self, cfg: VolumeSceneConfig, edits: tuple[LocalEdit, ...],
-        result: tuple[PreparedVolumeScene, tuple[np.ndarray, CameraPose | None] | None, str],
-    ) -> None:
-        self._live_cache = None
-        self.scene, self._camera_preview, error = result
-        self._built_cfg = cfg
-        self._preview_settings = None
-        self._applied_edits = edits
-        self._refresh_canvas()
-        if error:
-            self.statusBar().showMessage(f"雕刻已应用，预览渲染失败 · {error.splitlines()[0]}")
-            self.statusBar().setToolTip(error)
-        else:
-            self.statusBar().showMessage(f"雕刻已应用 · {self.scene.build_volume_sec:.1f}s")
+        self._start_job(update, ready, "更新电离空腔深度")
 
     def _choose_output(self) -> None:
         start = self._output_dir if self._output_dir.is_dir() else _ROOT
@@ -2914,7 +2653,8 @@ class DeepSpaceWorkbench(QMainWindow):
         self._start_job(
             lambda progress: export_web_bundle(scene, camera, dest, on_progress=progress),
             lambda result: self.statusBar().showMessage(f"已导出网页 3D 包（{result['total_bytes'] / 1e6:.1f} MB）"),
-            "导出网页 3D 互动包",
+            # Let the exporter release the directory lock and finish its file transaction after close.
+            "导出网页 3D 互动包", finish_cleanup=True,
         )
 
     def _request_export(self) -> None:
@@ -2924,9 +2664,9 @@ class DeepSpaceWorkbench(QMainWindow):
             label = "导出 MP4"
             if camera.output_width > self._hardware_recommendation.output_width:
                 label += " · " + self.export_hint.text()
-            self._start_job(
-                partial(export_scene_video, self.scene, camera), self._export_ready, label,
-            )
+            cancel = Event()
+            self._start_job(partial(export_scene_video, self.scene, camera, cancel_event=cancel),
+                            self._export_ready, label, cancel_event=cancel)
 
     def _choose_batch_projects(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "添加批量工程", str(self._project_path or _ROOT), _PROJECT_FILTER)
@@ -3037,6 +2777,8 @@ class DeepSpaceWorkbench(QMainWindow):
 
     @Slot(int, int, object, str, str)
     def _batch_progress(self, index: int, total: int, path: Path, stage: str, message: str) -> None:
+        if self._closing:
+            return
         item = self.batch_list.item(index - 1)
         if stage in _BATCH_STATUS or stage == "pending":
             label = _BATCH_STATUS.get(stage, "等待")
@@ -3079,18 +2821,18 @@ class DeepSpaceWorkbench(QMainWindow):
 
     def _start_job(
         self, operation: Callable[[Progress], object], receive: Callable[[object], None], label: str,
+        *, cancel_event: Event | None = None, finish_cleanup: bool = False,
     ) -> None:
-        if self._job is not None:
+        if self._job is not None or self._closing:
             return
         self._stop_explore()
         if self._live_timer.isActive():
             self._stop_live_preview()
-        job = self._job = _Job(operation, self)
+        job = self._job = _Job(operation, cancel_event, finish_cleanup=finish_cleanup)
         job.progress.connect(self._job_progress)
         job.result.connect(self._job_result)
         job.error.connect(self._job_error)
         job.finished.connect(self._job_finished)
-        job.finished.connect(job.deleteLater)
         self._progress_start = monotonic()
         self._previous_progress = None
         self._seconds_per_unit = None
@@ -3100,14 +2842,22 @@ class DeepSpaceWorkbench(QMainWindow):
         self._sync_actions()
         job.start()
 
+    def _retire_job(self) -> None:
+        if self._job is not None:
+            self._job.cancel.set()
+            self._retiring_jobs.add(self._job)
+            self._job = None
+            self._receive_result = None
+
     @Slot(object)
     def _job_result(self, result: object) -> None:
-        if self._receive_result and self.sender() not in self._retiring_builds:
+        if not self._closing and self._receive_result and self.sender() is self._job:
             self._receive_result(result)
 
     @Slot(int, int, str)
     def _job_progress(self, done: int, total: int, stage: str) -> None:
-        if self.sender() in self._retiring_builds or (self._live_cancel and self._live_cancel.is_set()):
+        sender = self.sender()
+        if self._closing or (isinstance(sender, _Job) and sender is not self._job):
             return
         self.progress_bar.setRange(0, total)
         self.progress_bar.setValue(done)
@@ -3128,7 +2878,8 @@ class DeepSpaceWorkbench(QMainWindow):
 
     @Slot(str)
     def _job_error(self, message: str) -> None:
-        if self.sender() in self._retiring_builds or (self._live_cancel and self._live_cancel.is_set()):
+        sender = self.sender()
+        if self._closing or (isinstance(sender, _Job) and sender is not self._job):
             return
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
@@ -3138,40 +2889,33 @@ class DeepSpaceWorkbench(QMainWindow):
     @Slot()
     def _job_finished(self) -> None:
         finished = self.sender()
-        if finished in self._retiring_builds:
-            self._retiring_builds.remove(finished)
-            self.clean_cache_button.setEnabled(self._job is None and not self._retiring_builds)
-            if self._close_when_idle and not self._retiring_builds and self._job is None:
-                self.close()
+        if finished in self._retiring_jobs:
+            self._retiring_jobs.remove(finished)
+            if not self._closing:
+                self.clean_cache_button.setEnabled(self._job is None and not self._retiring_jobs)
             return
         self._job = None
         self._receive_result = None
         self._batch_cancel_event = None
         self._batch_pause_event = None
-        if self._live_cancel is not None and self._live_cancel.is_set():
-            self.progress_bar.setRange(0, 1)
-            self.progress_bar.setValue(0)
-            self.statusBar().showMessage("已停止动态预览")
         self._live_cancel = None
         self._build_cancel = None
         if self.progress_bar.maximum() == 0:
             self.progress_bar.setRange(0, 1)
             self.progress_bar.setValue(1)
         self._sync_actions()
-        if self._close_when_idle:
-            self.close()
 
     def closeEvent(self, event) -> None:
-        self._stop_explore()
+        self._closing = True
         self._stop_live_preview(restore_canvas=False)
-        if self._job is not None or self._retiring_builds:
-            self._close_when_idle = True
-            self._cancel_build()
-            self._cancel_batch()
-            self.statusBar().showMessage("后台任务完成后关闭窗口")
-            event.ignore()
-            return
-        self._finish_stroke()
+        if self._build_cancel is not None:
+            self._build_cancel.set()
+            self._build_cancel = None
+        if self._batch_cancel_event is not None:
+            self._batch_cancel_event.set()
+        self._retire_job()
+        self._stop_explore()
+        self._detail_timer.stop()
         self._autosave_timer.stop()
         self._autosave()
         super().closeEvent(event)

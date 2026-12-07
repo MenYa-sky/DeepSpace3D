@@ -225,8 +225,11 @@ def test_offscreen_workbench_target_and_live_preview(photo, tmp_path, monkeypatc
         assert not window._live_timer.isActive()
         window.export_preview_button.click()
         assert window._job is not None and window.export_preview_button.text() == "停止预览"
+        cancelled_job = window._job
         window.export_preview_button.click()
-        wait_for_job()
+        assert window._job is None and window.export_preview_button.isEnabled()
+        assert cancelled_job.wait(500)
+        app.processEvents()
         assert not window._live_timer.isActive()
 
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(project), ""))

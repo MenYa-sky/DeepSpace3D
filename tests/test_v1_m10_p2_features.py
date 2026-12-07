@@ -292,8 +292,8 @@ def test_workbench_recommendation_and_export(workbench, monkeypatch):
     assert "集成显卡" in w.hardware_summary.text() and w.export_hint.isVisible()
     assert w._camera_config().output_width == 3840
     exported = []
-    monkeypatch.setattr(ui, "export_scene_video", lambda scene, camera: exported.append(camera.output_width))
-    monkeypatch.setattr(w, "_start_job", lambda operation, receive, label: operation())
+    monkeypatch.setattr(ui, "export_scene_video", lambda scene, camera, **kwargs: exported.append(camera.output_width))
+    monkeypatch.setattr(w, "_start_job", lambda operation, receive, label, **kwargs: operation())
     w.scene = object()
     w._request_export()
     w.scene = None

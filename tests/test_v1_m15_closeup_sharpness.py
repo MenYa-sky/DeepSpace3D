@@ -145,7 +145,7 @@ def test_explore_settles_cancels_and_reuses_gpu(scene, tmp_path, monkeypatch):
         assert sum(f.shape[1] == 1280 for _, _, f in calls) == 1 and not timer.isActive()
         QTest.keyClick(canvas, Qt.Key.Key_D)
         assert calls[-1][2].shape[1] == 720 and timer.isActive()
-        window.explore_button.click()
+        window.explore_exit_button.click()
         assert not timer.isActive()
     finally:
         window.close()

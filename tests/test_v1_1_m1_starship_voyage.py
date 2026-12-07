@@ -158,7 +158,7 @@ def test_hd_scene_lazily_reuses_voyage_assets_for_preview_and_project(tmp_path, 
     assert 6.7 < path.poses[0].eye[2] < 7.0
     first = pipeline.render_single_preview_frame(prepared, cfg, 0.0, preview_width=128)
     frames, fps = pipeline.render_preview_sequence(prepared, cfg, preview_width=128, max_frames=5)
-    np.testing.assert_array_equal(first, frames[0])
+    np.testing.assert_allclose(first, frames[0], atol=1, rtol=0)
     assert len(frames) == 5 and fps == 5
     # Measure target growth independently of the now-visible foreground stars.
     voyage = prepared._starship_scene

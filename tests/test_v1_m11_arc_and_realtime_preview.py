@@ -37,7 +37,7 @@ def test_preview_duration_and_gpu_frames(scene, duration, mode, n, limit, record
     frames, fps = render_preview_sequence(scene, camera, **({"max_frames": limit} if limit else {}))
     elapsed = perf_counter() - start
     record_property("preview_render_seconds", round(elapsed, 3))
-    assert len(frames) == (limit or duration * 15)
+    assert len(frames) == (limit or duration * 12)
     assert len(frames) / fps == pytest.approx(duration)
     assert frames[0].shape[1] == 720
     np.testing.assert_array_equal(frames[0], frames[-1])
