@@ -184,6 +184,7 @@ window.fetch = async (url, options) => {
 };
 let pixels, needles = 0, geometry = null;
 let hitch = 0, clockOffset = 0, chargeAfterHitch, visibleSprint = false;
+const optics = {idleFrames:0, idleExact:true};
 const raf = requestAnimationFrame.bind(window);
 window.requestAnimationFrame = callback => raf(now => {
     if (hitch && --hitch === 0) clockOffset += 2500;
@@ -210,12 +211,65 @@ proto.drawArraysInstanced = function(...args) {
     drawInstanced.apply(this,args);
     if (args[3] === 2400 && document.body.dataset.warp === 'sprint') needles++;
 };
+function changedPixels(gl, args, optical, current, withoutEffect) {
+    const read = () => {
+        const data = new Uint8Array(120*80*4);
+        gl.readPixels(120,80,120,80,gl.RGBA,gl.UNSIGNED_BYTE,data);
+        return data;
+    };
+    const lit = read();
+    gl.uniform4fv(optical,withoutEffect);
+    draw.apply(gl,args);
+    const reference = read();
+    gl.uniform4fv(optical,current);
+    draw.apply(gl,args);
+    let changed = 0;
+    for (let i=0; i<lit.length; i+=4) {
+        changed += Math.max(Math.abs(lit[i]-reference[i]), Math.abs(lit[i+1]-reference[i+1]),
+                            Math.abs(lit[i+2]-reference[i+2])) > 2;
+    }
+    return changed;
+}
 proto.drawArrays = function(...args) {
     draw.apply(this,args);
     const code = this.getError();
     if (code) errors.push('WebGL '+code);
     const program = this.getParameter(this.CURRENT_PROGRAM);
     const flight = this.getUniform(program,this.getUniformLocation(program,'flight'));
+    const optical = this.getUniformLocation(program,'warpOptical');
+    const [blur, dispersion, flash, skyCut] = this.getUniform(program,optical);
+    if (!phase()) {
+        optics.idleFrames++;
+        optics.idleExact &&= blur === 0 && dispersion === 0 && flash === 0 && skyCut === 0;
+    } else if (phase() === 'charge' && blur > 0.5 && flash > 0.12 && flight[0] > 0) {
+        optics.charge = [blur,dispersion,flash,skyCut];
+        optics.chargeChanges ??= changedPixels(this,args,optical,optics.charge,[0,0,flash,skyCut]);
+    } else if (phase() === 'sprint') {
+        if (!optics.ignition && flash > 0.4 && flight[0] === 0) {
+            const readCenter = () => {
+                const pixel = new Uint8Array(4);
+                this.readPixels(180,120,1,1,this.RGBA,this.UNSIGNED_BYTE,pixel);
+                return Array.from(pixel);
+            };
+            const lit = readCenter();
+            this.uniform4f(optical,blur,dispersion,0,skyCut);
+            draw.apply(this,args);
+            const unlit = readCenter();
+            this.uniform4f(optical,blur,dispersion,flash,skyCut);
+            draw.apply(this,args);
+            optics.ignition = {optical:[blur,dispersion,flash,skyCut],lit,unlit};
+        }
+        if (flight[0] === 0 && flash === 0 && !blur && !dispersion && !skyCut) optics.cruise = true;
+        if (flight[0] > 0.5) optics.reveal = [blur,dispersion,flash,skyCut];
+    } else if (phase() === 'brake') {
+        if (blur > 0.5 && flash > 0.12) {
+            optics.arrival = [blur,dispersion,flash,skyCut];
+            optics.arrivalChanges ??= changedPixels(this,args,optical,optics.arrival,[0,0,flash,skyCut]);
+            optics.cutChanges ??= changedPixels(this,args,optical,optics.arrival,[blur,dispersion,flash,0]);
+        }
+        if (blur === 0 && dispersion === 0 && flash === 0 && skyCut > 0) optics.focusing = true;
+        if (blur === 0 && dispersion === 0 && flash === 0 && skyCut === 0) optics.settled = true;
+    }
     if (clockOffset && !chargeAfterHitch) chargeAfterHitch = {phase:phase(),alpha:flight[0]};
     if (phase() === 'sprint' && current()?.startsWith('丙') && flight[0] > 0.5) visibleSprint = true;
     if (!pixels && needles >= 5 && phase() === 'sprint' && flight[2] === 1) {
@@ -303,7 +357,7 @@ addEventListener('DOMContentLoaded', async () => {
         postMessage({type:'warpTo',target:'c'},'*');
         await until(() => !phase() && current()?.startsWith('丙'));
         await send({extended,swapped,recovered,ignoresInvalid,stable:snapshot()===baseline,pixels,errors,geometry,
-                    chargeAfterHitch,visibleSprint,requestPhases,uploadPhases,radii:projectedRadii()});
+                    chargeAfterHitch,visibleSprint,requestPhases,uploadPhases,optics,radii:projectedRadii()});
     } catch (error) { await send({error:error.message,errors}); }
 });
 </script>
@@ -367,6 +421,21 @@ def test_chromium_warp_query_click_message_upload_and_recovery(targets, tmp_path
     assert result["visibleSprint"], result
     assert set(result["requestPhases"]) == {"charge"}, result
     assert set(result["uploadPhases"]) == {"sprint"}, result
+    optics = result["optics"]
+    assert optics["idleFrames"] >= 3 and optics["idleExact"], optics
+    blur, dispersion, flash, sky_cut = optics["charge"]
+    assert blur > .5 and dispersion == pytest.approx(.85 * blur) and .12 < flash <= .441 and sky_cut > .4, optics
+    ignition = optics["ignition"]
+    assert ignition["optical"] == pytest.approx([0, 0, .44, 0]), optics
+    lit, unlit = ignition["lit"], ignition["unlit"]
+    assert unlit[2] + 50 < lit[2] < 250 and lit[0] < lit[1] < lit[2], optics
+    assert optics["cruise"], optics
+    blur, dispersion, flash, sky_cut = optics["reveal"]
+    assert blur > .5 and dispersion == pytest.approx(.65 / .72 * blur) and flash == 0 and sky_cut == 1, optics
+    blur, dispersion, flash, sky_cut = optics["arrival"]
+    assert blur > .5 and dispersion == pytest.approx(.75 * blur) and .12 < flash <= .16 and sky_cut >= .95, optics
+    assert optics["chargeChanges"] > 10 and optics["arrivalChanges"] > 10 and optics["cutChanges"] > 10, optics
+    assert optics["focusing"] and optics["settled"], optics
     tails, heads = zip(*result["radii"])
     assert all(tail < head for tail, head in zip(tails, heads))
     assert 0 < heads[0] < heads[1] < heads[2] < 1

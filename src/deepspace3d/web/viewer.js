@@ -174,6 +174,7 @@ uniform float opticalScale;
 uniform float closeup_sharpen, zoom_factor;
 uniform vec4 grade;
 uniform vec4 flight;
+uniform vec4 warpOptical;
 in vec2 ndc;
 out vec4 color;
 vec3 shoulder(vec3 light) {
@@ -190,7 +191,15 @@ vec3 compositeWarp(vec3 scene, ivec2 pixel) {
     float mist = smoothstep(0.10,0.55,r)*exp(-0.9*r*r)*(0.12+0.23*filaments);
     vec3 air = (vec3(8,20,40)*(.48*halo) + vec3(22,56,104)*mist) / 255.0;
     vec3 combined = scene + texelFetch(warpImage,pixel,0).rgb + flight.z*flight.y*air;
-    return mix(combined,shoulder(combined),flight.y);
+    float compression = flight.y;
+    if (warpOptical.z > 0.001) {
+        float r2 = dot(ndc,ndc);
+        float coreGlow = exp(-3.2*r2);
+        float broadHalo = 0.35*exp(-0.9*r2);
+        combined += warpOptical.z*(vec3(0.52,0.80,1.0)*coreGlow + vec3(0.18,0.36,0.68)*broadHalo);
+        compression = max(compression,smoothstep(0.0,0.44,warpOptical.z));
+    }
+    return mix(combined,shoulder(combined),compression);
 }
 float neighbor_luma(ivec2 pixel, float center) {
     ivec2 last = textureSize(cloudImage,0) - ivec2(1);
@@ -198,19 +207,50 @@ float neighbor_luma(ivec2 pixel, float center) {
     if (sum.a < 0.035) return center;
     return dot(sum.rgb / (opticalScale * sum.a), LUMA);
 }
-void main() {
-    ivec2 pixel = ivec2(gl_FragCoord.xy);
-    if (flight.x == 0.0) {
-        color = vec4(compositeWarp(vec3(0),pixel),1);
-        return;
-    }
-    vec4 sum = texelFetch(cloudImage,pixel,0);
+vec2 rayPhotoUV(vec2 screen) {
+    vec3 ray = axes * vec3(screen/lens,1);
+    return photoUV(eye + ray*(-eye.z/min(-1e-6,ray.z)));
+}
+vec3 sceneLight(vec4 sum, vec2 screen) {
     vec3 light = sum.rgb/(opticalScale*max(0.035,sum.a));
     if (sum.a < 0.035) {
-        vec3 ray = axes * vec3(ndc/lens,1);
-        vec2 uv = photoUV(eye + ray*(-eye.z/min(-1e-6,ray.z)));
-        light = mix(optical(texture(underlay,uv).rgb),light,smoothstep(0.0,0.035,sum.a));
+        light = mix(optical(textureLod(underlay,rayPhotoUV(screen),0.0).rgb),light,smoothstep(0.0,0.035,sum.a));
     }
+    return light;
+}
+vec3 toneScene(vec3 light, vec3 stars) {
+    vec3 rgb = 1.0-clamp(exp(-max(light,vec3(0)))*(1.0-stars),0.0,1.0);
+    rgb = (rgb*grade.x-0.5)*grade.y+0.5;
+    rgb = clamp(mix(vec3(dot(rgb,vec3(0.299,0.587,0.114))),rgb,grade.z),0.0,1.0);
+    return rgb + grade.w*vec3(0.42,0.08,-0.46)*rgb*(1.0-rgb);
+}
+vec3 sampleScene(vec2 uv) {
+    uv = clamp(uv,0.0,1.0);
+    return toneScene(sceneLight(textureLod(cloudImage,uv,0.0),2.0*uv-1.0),textureLod(starImage,uv,0.0).rgb);
+}
+vec3 zoomStreaks(vec2 uv) {
+    vec2 dir = uv-0.5;
+    float radius = length(dir);
+    float stepScale = warpOptical.x*0.16*radius;
+    vec2 span = stepScale*dir/max(radius,1e-6);
+    vec2 dispersion = 0.018*warpOptical.y*dir;
+    vec3 sum = vec3(0);
+    float total = 0.0;
+    for (int i=0; i<10; ++i) {
+        float tap = 2.0*float(i)/9.0-1.0;
+        float weight = 1.0-0.75*tap*tap;
+        // A longer inward sampling tail carries source light outward on screen.
+        vec2 point = uv+(tap-0.5)*span;
+        sum += weight*vec3(sampleScene(point+dispersion).r,
+                           sampleScene(point).g,
+                           sampleScene(point-dispersion).b);
+        total += weight;
+    }
+    return sum/total;
+}
+vec3 sharpScene(ivec2 pixel) {
+    vec4 sum = texelFetch(cloudImage,pixel,0);
+    vec3 light = sceneLight(sum,ndc);
     float strength = closeup_sharpen * smoothstep(1.05, 2.20, zoom_factor);
     if (strength > 0.0 && sum.a >= 0.035) {
         float center = dot(light, LUMA);
@@ -223,22 +263,33 @@ void main() {
         float gain = clamp((center - blur) / max(0.03, center), -0.12, 0.12);
         light *= 1.0 + 1.5 * strength * mask * gain;
     }
-    vec3 stars = texelFetch(starImage,pixel,0).rgb;
-    vec3 rgb = 1.0-clamp(exp(-max(light,vec3(0)))*(1.0-stars),0.0,1.0);
-    rgb = (rgb*grade.x-0.5)*grade.y+0.5;
-    rgb = clamp(mix(vec3(dot(rgb,vec3(0.299,0.587,0.114))),rgb,grade.z),0.0,1.0);
-    rgb += grade.w*vec3(0.42,0.08,-0.46)*rgb*(1.0-rgb);
-    if (flight.w > 0.0) {
-        vec3 ray = axes * vec3(ndc/lens,1);
-        vec2 uv = photoUV(eye + ray*(-eye.z/min(-1e-6,ray.z)));
-        vec2 offset = abs(uv-0.5);
-        float frame = 1.0-smoothstep(0.40,0.51,max(offset.x,offset.y));
-        float r = length(offset*vec2(aspect,1)/min(aspect,1.0));
-        float feather = 1.0-smoothstep(0.29,0.51,r);
-        rgb *= mix(1.0,frame,smoothstep(0.0,0.18,flight.w)) * mix(1.0,feather,flight.w);
+    return toneScene(light,texelFetch(starImage,pixel,0).rgb);
+}
+void main() {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    if (flight.x == 1.0 && flight.y == 0.0 && flight.w == 0.0 && all(equal(warpOptical,vec4(0)))) {
+        color = vec4(sharpScene(pixel),1);
+        return;
     }
-    rgb *= flight.x;
-    if (flight.y > 0.0) rgb = compositeWarp(rgb,pixel);
+    float radialFade = 1.0;
+    if (flight.x > 0.0 && flight.w > 0.0) {
+        float r = length((rayPhotoUV(ndc)-0.5)*vec2(aspect,1)/min(aspect,1.0));
+        radialFade = 1.0-smoothstep(0.0,0.45,flight.w)*smoothstep(0.28,0.50,r);
+    }
+    if (flight.x == 0.0 || radialFade == 0.0) {
+        color = vec4(compositeWarp(vec3(0),pixel),1);
+        return;
+    }
+    float streakWeight = smoothstep(0.001,0.22,warpOptical.x);
+    vec3 rgb = vec3(0);
+    if (streakWeight < 1.0) rgb = sharpScene(pixel);
+    if (streakWeight > 0.0) rgb = mix(rgb,zoomStreaks(0.5+0.5*ndc),streakWeight);
+    if (warpOptical.w > 0.001) {
+        float organic = smoothstep(0.025,0.22,dot(rgb,LUMA));
+        rgb *= mix(1.0,organic,warpOptical.w);
+    }
+    rgb *= flight.x*radialFade;
+    if (flight.y > 0.0 || warpOptical.z > 0.001) rgb = compositeWarp(rgb,pixel);
     color = vec4(rgb,1);
 }
 `;
@@ -557,8 +608,9 @@ function renderer(gl, galleryMode) {
     const smallScreen = matchMedia("(pointer: coarse), (max-width: 700px)");
     const homeProfile = [[0,1,0],[0,1,1]];
     const floating = gl.getExtension("EXT_color_buffer_float");
-    const targets = (galleryMode?[6,7,8]:[6,7])
-        .map(unit => ({unit,tex:texture(gl,unit,gl.NEAREST),fb:gl.createFramebuffer()}));
+    const targets = (galleryMode?[6,7,8]:[6,7]).map(unit => ({
+        unit,tex:texture(gl,unit,galleryMode && unit!==8 ? gl.LINEAR : gl.NEAREST),fb:gl.createFramebuffer()
+    }));
     let allocatedWidth = 0, allocatedHeight = 0, opticalScale = 1;
     function allocate(w,h,useFloat) {
         let ok = true;
@@ -649,6 +701,10 @@ function renderer(gl, galleryMode) {
         gl.bindVertexArray(null);
         use(resolve);
         gl.uniform4f(resolve.u.flight,sceneAlpha,flight?.visibility ?? 0,flight?.intensity ?? 0,flight?.feather ?? 0);
+        if (galleryMode) {
+            gl.uniform4f(resolve.u.warpOptical,flight?.radialBlur ?? 0,flight?.chromatic ?? 0,
+                         flight?.flashPulse ?? 0,flight?.lumaCut ?? 0);
+        }
         gl.drawArrays(gl.TRIANGLES,0,3);
     }
     return {resize,draw};
@@ -877,6 +933,8 @@ async function start() {
             flight.resumeIntensity = flight.intensity;
             flight.resumeVisibility = flight.visibility;
             flight.resumeFeather = flight.feather ?? 0;
+            flight.resumeBlur = flight.radialBlur ?? 0;
+            flight.resumeLumaCut = flight.lumaCut ?? 0;
             warpPhase(flight,"recover");
             $("notice").textContent = "目标暂未载入 · 请重试";
             $("notice").hidden = false;
@@ -893,9 +951,14 @@ async function start() {
             const shake = Math.sin(Math.PI*t)*t*0.011;
             flight.pose.yaw += shake*(Math.sin(t*95) + 0.5*Math.cos(t*157));
             flight.pose.pitch += shake*(Math.cos(t*113) + 0.5*Math.sin(t*179));
-            flight.sceneAlpha = 1-smooth(0.42,1,t);
+            flight.sceneAlpha = 1-smooth(0.64,1,t);
             flight.feather = smooth(0.18,0.92,t);
-            flight.intensity = flight.visibility = 0.45*smooth(0.10,1,t);
+            flight.intensity = 0.45*smooth(0.10,1,t);
+            flight.visibility = flight.intensity*smooth(0.38,1,t);
+            flight.radialBlur = smooth(0.22,1,t)**1.35;
+            flight.chromatic = 0.85*flight.radialBlur;
+            flight.flashPulse = 0.44*smooth(0.68,1,t);
+            flight.lumaCut = 0.55*smooth(0.25,0.95,t);
         } else if (flight.phase === "sprint") {
             if (flight.assets) {
                 // Decoding and GPU uploads begin after the charge has finished.
@@ -909,16 +972,25 @@ async function start() {
             flight.pose = flight.reveal ? poseBetween(flight.reveal,flight.approach,arrival) : flight.away;
             flight.sceneAlpha = revealAlpha*arrival;
             flight.feather = 1;
-            flight.intensity = flight.visibility = mix(0.35,1,smooth(0,0.27,flight.time));
+            flight.intensity = flight.visibility = mix(0.45,1,smooth(0,0.27,flight.time));
+            flight.radialBlur = 0.72*arrival;
+            flight.chromatic = 0.65*arrival;
+            flight.flashPulse = 0.44*(1-smooth(0,0.28,flight.time));
+            flight.lumaCut = flight.reveal ? 1 : 0;
         } else {
             const t = clamp(flight.time/brakeSeconds,0,1);
             const recovering = flight.phase === "recover";
-            flight.pose = poseBetween(flight.approach,flight.end,smooth(0,1,t));
+            flight.pose = poseBetween(flight.approach,flight.end,smooth(0,recovering?1:0.95,t));
             flight.pose.fov = mix(flight.approach.fov,flight.end.fov,smooth(0,0.74,t));
             flight.sceneAlpha = mix(recovering?flight.resumeAlpha:revealAlpha,1,smooth(0.04,0.89,t));
-            flight.feather = (recovering?flight.resumeFeather:1)*(1-smooth(0,0.86,t));
+            // Keep edge-clamped sky offscreen until the approach nearly fills the view.
+            flight.feather = (recovering?flight.resumeFeather:1)*(1-smooth(recovering?0:0.73,0.98,t));
             flight.intensity = (recovering?flight.resumeIntensity:1)*(1-smooth(0,0.74,t));
             flight.visibility = (recovering?flight.resumeVisibility:1)*(1-smooth(0.09,0.80,t));
+            flight.radialBlur = (recovering?flight.resumeBlur:0.78)*(1-smooth(0,0.62,t));
+            flight.chromatic = 0.75*flight.radialBlur;
+            flight.flashPulse = !recovering && t<0.30 ? 0.16*Math.sin(Math.PI*t/0.30) : 0;
+            flight.lumaCut = (recovering?flight.resumeLumaCut:1)*(1-smooth(0.18,0.88,t));
             if (t===1) {
                 camera = fit(flight.end);
                 finishWarp();
