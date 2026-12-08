@@ -175,6 +175,7 @@ uniform float closeup_sharpen, zoom_factor;
 uniform vec4 grade;
 uniform vec4 flight;
 uniform vec4 warpOptical;
+uniform vec4 warpTint;
 in vec2 ndc;
 out vec4 color;
 vec3 shoulder(vec3 light) {
@@ -189,14 +190,14 @@ vec3 compositeWarp(vec3 scene, ivec2 pixel) {
                     * (0.52+0.48*sin(dot(direction,vec2(-64,111))+5.0*r));
     float halo = exp(-2.4*r*r);
     float mist = smoothstep(0.10,0.55,r)*exp(-0.9*r*r)*(0.12+0.23*filaments);
-    vec3 air = (vec3(8,20,40)*(.48*halo) + vec3(22,56,104)*mist) / 255.0;
+    vec3 air = warpTint.rgb*warpTint.w*(0.075*halo + 0.32*mist);
     vec3 combined = scene + texelFetch(warpImage,pixel,0).rgb + flight.z*flight.y*air;
     float compression = flight.y;
     if (warpOptical.z > 0.001) {
         float r2 = dot(ndc,ndc);
         float coreGlow = exp(-3.2*r2);
         float broadHalo = 0.35*exp(-0.9*r2);
-        combined += warpOptical.z*(vec3(0.52,0.80,1.0)*coreGlow + vec3(0.18,0.36,0.68)*broadHalo);
+        combined += warpOptical.z*warpTint.rgb*warpTint.w*(coreGlow + 0.60*broadHalo);
         compression = max(compression,smoothstep(0.0,0.44,warpOptical.z));
     }
     return mix(combined,shoulder(combined),compression);
@@ -333,6 +334,7 @@ void main() {
 const warpFS = `
 uniform float warpIntensity, warpVisibility;
 uniform vec2 viewport;
+uniform vec4 warpTint;
 in vec2 needle;
 flat in float radius, doppler, brightness, stretched;
 flat in vec3 starColor;
@@ -344,19 +346,19 @@ void main() {
     float streak = smoothstep(0.0,0.22,u) * mix(0.42,1.0,sqrt(u)) * (1.0-smoothstep(0.97,1.0,u));
     float core = exp(-7.0*v*v);
     float aura = 0.38*exp(-1.6*v*v);
-    vec3 ice = mix(vec3(0.56,0.76,1.0),vec3(0.93,0.97,1.0),max(doppler,smoothstep(0.55,0.96,u)));
-    vec3 coreColor = mix(starColor,ice,warpIntensity);
-    vec3 auraColor = vec3(0.12,0.42,1.0);
+    float highlight = max(doppler,smoothstep(0.55,0.96,u));
+    vec3 coreColor = mix(warpTint.rgb*mix(vec3(1),starColor,0.14),vec3(0.90,0.97,1.0),0.24*highlight);
+    vec3 auraColor = warpTint.rgb;
     float r = length((2.0*gl_FragCoord.xy-viewport)/viewport.y);
     float prism = smoothstep(0.40,0.55,1.0-starColor.b) * smoothstep(0.32,0.95,r)
                 * (1.0-smoothstep(0.65,0.98,u)) * warpIntensity * stretched;
-    coreColor = mix(coreColor,vec3(1.0,0.57,0.24),0.88*prism);
-    auraColor = mix(auraColor,vec3(0.78,0.28,0.06),prism);
+    coreColor = mix(coreColor,vec3(1.0,0.73,0.43),0.36*prism);
+    auraColor = mix(auraColor,vec3(1.0,0.65,0.32),0.52*prism);
     float opening = smoothstep(0.11,0.36,r)*mix(0.29,1.0,smoothstep(0.18,0.88,r));
     opening = mix(1.0,opening,warpIntensity);
     float vignette = 1.0-0.20*smoothstep(0.8,1.85,radius)*warpIntensity;
     color = vec4((coreColor*core + auraColor*aura*warpIntensity) * mix(point,streak,stretched)
-                 * brightness * vignette * opening * warpVisibility,0);
+                 * brightness * vignette * opening * warpVisibility * (0.72*warpTint.w),0);
 }
 `;
 
@@ -468,6 +470,44 @@ function texture(gl, unit, filter) {
 }
 
 const sceneSamplers = ["geometryMap","underlay","foreground","alphaMap","dustMap","atlas"];
+const defaultWarpTint = [1,1,1,0.30];
+const paletteSize = 32;
+let paletteContext;
+function extractPalette(bitmap) {
+    paletteContext.drawImage(bitmap,0,0,paletteSize,paletteSize);
+    const pixels = paletteContext.getImageData(0,0,paletteSize,paletteSize).data;
+    let red=0, green=0, blue=0, luminance=0, total=0;
+    for (let i=0; i<pixels.length; i+=4) {
+        const r = pixels[i], g = pixels[i+1], b = pixels[i+2];
+        const luma = 0.2126*r + 0.7152*g + 0.0722*b;
+        if (luma <= 255*0.08) continue;
+        const peak = Math.max(r,g,b);
+        const saturation = (peak-Math.min(r,g,b))/peak;
+        const weight = luma*(0.4+saturation);
+        red += r*weight;
+        green += g*weight;
+        blue += b*weight;
+        luminance += luma*weight;
+        total += weight;
+    }
+    if (!total) return defaultWarpTint;
+    // Separate hue from exposure. Lift subtle color differences and soften vivid samples.
+    const peak = Math.max(red,green,blue);
+    const chroma = 1-Math.min(red,green,blue)/peak;
+    const strength = 1.35/(1+0.85*chroma);
+    const rgb = [red,green,blue].map(channel => 1-strength*(1-channel/peak));
+    const lumaGain = clamp((luminance/total)/(255*0.30),0.30,1.30);
+    return [...rgb,lumaGain];
+}
+
+function targetAccent(target) {
+    const accent = target.accent;
+    if (Array.isArray(accent) && accent.length===3 && accent.every(Number.isFinite)) {
+        return accent.map(channel => clamp(channel,0,1));
+    }
+    return null;
+}
+
 async function fetchTarget(target) {
     const base = new URL(target ? target.path.replace(/\/$/,"")+"/" : "./",document.baseURI);
     const controller = new AbortController();
@@ -492,6 +532,7 @@ async function fetchTarget(target) {
 
 async function loadTarget(gl, {scene,target,starBytes,names,blobs}) {
     const textures = [], meshes = {}, geometry = [];
+    let tint = defaultWarpTint;
     function destroy() {
         for (const tex of textures) gl.deleteTexture(tex);
         for (const {vao,buffers} of [...geometry,...Object.values(meshes)]) {
@@ -513,6 +554,11 @@ async function loadTarget(gl, {scene,target,starBytes,names,blobs}) {
         }
         try {
             if (gl.isContextLost()) throw Error("图形上下文已中断");
+            if (target && unit===1) {
+                tint = extractPalette(bitmap);
+                const accent = targetAccent(target);
+                if (accent) tint = [...accent,tint[3]];
+            }
             textures[unit] = texture(gl,unit,gl.LINEAR);
             gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,bitmap);
             if (gl.getError() !== gl.NO_ERROR) throw Error("无法上传纹理："+names[unit]);
@@ -534,7 +580,7 @@ async function loadTarget(gl, {scene,target,starBytes,names,blobs}) {
         ]));
         if (gl.getError() !== gl.NO_ERROR) throw Error("无法上传场景几何");
         if (target) await waitForGPU(gl);
-        return {scene,target,textures,meshes,geometry,ranges,profiles,destroy};
+        return {scene,target,tint,textures,meshes,geometry,ranges,profiles,destroy};
     } catch (error) {
         destroy();
         throw error;
@@ -601,6 +647,7 @@ function renderer(gl, galleryMode) {
             gl.uniform1f(u.warpIntensity,flight.intensity);
             gl.uniform1f(u.warpVisibility,flight.visibility);
             gl.uniform1f(u.corridorLength,corridorLength);
+            gl.uniform4fv(u.warpTint,flight.tint);
             gl.bindVertexArray(corridor.vao);
             gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,corridor.count);
         }
@@ -704,6 +751,7 @@ function renderer(gl, galleryMode) {
         if (galleryMode) {
             gl.uniform4f(resolve.u.warpOptical,flight?.radialBlur ?? 0,flight?.chromatic ?? 0,
                          flight?.flashPulse ?? 0,flight?.lumaCut ?? 0);
+            if (flight) gl.uniform4fv(resolve.u.warpTint,flight.tint);
         }
         gl.drawArrays(gl.TRIANGLES,0,3);
     }
@@ -802,6 +850,13 @@ async function start() {
     const gl = canvas.getContext("webgl2",{alpha:false,antialias:false,depth:false,stencil:false});
     if (!gl) throw Error("此浏览器未启用 WebGL2");
     const gallery = await discoverGallery();
+    if (gallery) {
+        // Prepare the sampling surface before any target's bitmap is decoded.
+        paletteContext = new OffscreenCanvas(paletteSize,paletteSize).getContext("2d",{alpha:false,willReadFrequently:true});
+        paletteContext.globalCompositeOperation = "copy";
+        paletteContext.fillRect(0,0,paletteSize,paletteSize);
+        paletteContext.getImageData(0,0,paletteSize,paletteSize);
+    }
     const targets = new Map(gallery?.targets.map(target => [target.id,target]));
     const requested = new URLSearchParams(location.search).get("target");
     const initial = targets.get(requested) ?? targets.get(gallery?.default) ?? gallery?.targets[0];
@@ -819,8 +874,9 @@ async function start() {
             const button = document.createElement("button");
             button.type = "button";
             button.textContent = target.name;
-            if (Array.isArray(target.accent) && target.accent.length===3 && target.accent.every(Number.isFinite)) {
-                const rgb = target.accent.map(channel => Math.round(255*clamp(channel,0,1)));
+            const accent = targetAccent(target);
+            if (accent) {
+                const rgb = accent.map(channel => Math.round(255*channel));
                 button.style.setProperty("--target-accent",`rgb(${rgb.join(" ")})`);
             }
             button.onclick = () => requestWarp(target.id);
@@ -895,7 +951,8 @@ async function start() {
         const focused = destinationBar.contains(document.activeElement);
         const from = camera;
         const away = {...home(Math.max(0.28,scene.home_z*0.22)), fov:sprintFov};
-        const flight = {from,away,focused,time:0,distance:0,intensity:0,visibility:0,sceneAlpha:1,fov:from.fov};
+        const flight = {from,away,focused,sourceTint:active.tint,tint:active.tint,
+                        time:0,distance:0,intensity:0,visibility:0,sceneAlpha:1,fov:from.fov};
         warp = flight;
         clearInput();
         clearTimeout(noticeTimer);
@@ -935,6 +992,7 @@ async function start() {
             flight.resumeFeather = flight.feather ?? 0;
             flight.resumeBlur = flight.radialBlur ?? 0;
             flight.resumeLumaCut = flight.lumaCut ?? 0;
+            flight.resumeTint = flight.tint;
             warpPhase(flight,"recover");
             $("notice").textContent = "目标暂未载入 · 请重试";
             $("notice").hidden = false;
@@ -969,6 +1027,13 @@ async function start() {
             }
             if (flight.ready && !flight.reveal && flight.time >= revealAt) arrive(flight);
             const arrival = flight.reveal ? smooth(0,revealSeconds,flight.time-flight.revealStart) : 0;
+            const blend = smooth(0,0.80,arrival);
+            const shift = smooth(0,0.28,flight.time)*(1-blend);
+            const tint = flight.sourceTint.map((value,i) => mix(value,active.tint[i],blend));
+            tint[0] *= 1-0.13*shift;
+            tint[1] *= 1-0.04*shift;
+            tint[2] = mix(tint[2],1,0.16*shift);
+            flight.tint = tint;
             flight.pose = flight.reveal ? poseBetween(flight.reveal,flight.approach,arrival) : flight.away;
             flight.sceneAlpha = revealAlpha*arrival;
             flight.feather = 1;
@@ -980,6 +1045,9 @@ async function start() {
         } else {
             const t = clamp(flight.time/brakeSeconds,0,1);
             const recovering = flight.phase === "recover";
+            flight.tint = recovering
+                ? flight.resumeTint.map((value,i) => mix(value,active.tint[i],smooth(0,1,t)))
+                : active.tint;
             flight.pose = poseBetween(flight.approach,flight.end,smooth(0,recovering?1:0.95,t));
             flight.pose.fov = mix(flight.approach.fov,flight.end.fov,smooth(0,0.74,t));
             flight.sceneAlpha = mix(recovering?flight.resumeAlpha:revealAlpha,1,smooth(0.04,0.89,t));

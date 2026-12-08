@@ -185,6 +185,8 @@ window.fetch = async (url, options) => {
 let pixels, needles = 0, geometry = null;
 let hitch = 0, clockOffset = 0, chargeAfterHitch, visibleSprint = false;
 const optics = {idleFrames:0, idleExact:true};
+const tints = {synced:true, charge:{}, brake:{}, reveal:{}};
+let beamTint;
 const raf = requestAnimationFrame.bind(window);
 window.requestAnimationFrame = callback => raf(now => {
     if (hitch && --hitch === 0) clockOffset += 2500;
@@ -209,8 +211,14 @@ proto.texImage2D = function(...args) {
 };
 proto.drawArraysInstanced = function(...args) {
     drawInstanced.apply(this,args);
-    if (args[3] === 2400 && document.body.dataset.warp === 'sprint') needles++;
+    if (args[3] === 2400 && phase()) {
+        if (phase() === 'sprint') needles++;
+        beamTint = readTint(this,this.getParameter(this.CURRENT_PROGRAM));
+    }
 };
+function readTint(gl, program) {
+    return Array.from(gl.getUniform(program,gl.getUniformLocation(program,'warpTint')));
+}
 function changedPixels(gl, args, optical, current, withoutEffect) {
     const read = () => {
         const data = new Uint8Array(120*80*4);
@@ -238,6 +246,15 @@ proto.drawArrays = function(...args) {
     const flight = this.getUniform(program,this.getUniformLocation(program,'flight'));
     const optical = this.getUniformLocation(program,'warpOptical');
     const [blur, dispersion, flash, skyCut] = this.getUniform(program,optical);
+    if (phase()) {
+        const tint = readTint(this,program), target = current()[0];
+        if (beamTint) tints.synced &&= tint.every((value,i) => value === beamTint[i]);
+        if (phase() === 'charge') tints.charge[target] = tint;
+        if (phase() === 'brake') tints.brake[target] ??= tint;
+        if (phase() === 'sprint' && flight[0] === 0 && flash === 0) tints.cruise ??= tint;
+        if (phase() === 'sprint' && flight[0] > 0.50) tints.reveal[target] = tint;
+    }
+    beamTint = null;
     if (!phase()) {
         optics.idleFrames++;
         optics.idleExact &&= blur === 0 && dispersion === 0 && flash === 0 && skyCut === 0;
@@ -357,7 +374,7 @@ addEventListener('DOMContentLoaded', async () => {
         postMessage({type:'warpTo',target:'c'},'*');
         await until(() => !phase() && current()?.startsWith('丙'));
         await send({extended,swapped,recovered,ignoresInvalid,stable:snapshot()===baseline,pixels,errors,geometry,
-                    chargeAfterHitch,visibleSprint,requestPhases,uploadPhases,optics,radii:projectedRadii()});
+                    chargeAfterHitch,visibleSprint,requestPhases,uploadPhases,optics,tints,radii:projectedRadii()});
     } catch (error) { await send({error:error.message,errors}); }
 });
 </script>
@@ -373,6 +390,12 @@ def test_chromium_warp_query_click_message_upload_and_recovery(targets, tmp_path
         pytest.skip("Chrome or Edge is unavailable")
     out = tmp_path / "gallery"
     export_web_gallery(targets, out, WebExportConfig(include_auto_tour=False))
+    # Model a brighter blue nebula and a dimmer rose nebula using the same test geometry.
+    for target, scale in (("b", (.77, 1.40, 2.15)), ("c", (1.25, .84, 1.20))):
+        underlay = out / "targets" / target / "underlay.webp"
+        with Image.open(underlay) as texture:
+            rgb = np.asarray(texture.convert("RGB")) * scale
+        Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).save(underlay, lossless=True)
     with Image.open(out / "targets/b/geometry.webp") as texture:
         geometry_sum = int(np.asarray(texture)[:,:,0].sum())
     page = (out / "index.html").read_text("utf-8").replace("</head>", PROBE + "</head>").encode("utf-8")
@@ -436,6 +459,19 @@ def test_chromium_warp_query_click_message_upload_and_recovery(targets, tmp_path
     assert blur > .5 and dispersion == pytest.approx(.75 * blur) and .12 < flash <= .16 and sky_cut >= .95, optics
     assert optics["chargeChanges"] > 10 and optics["arrivalChanges"] > 10 and optics["cutChanges"] > 10, optics
     assert optics["focusing"] and optics["settled"], optics
+    tints = result["tints"]
+    source, accent = tints["charge"]["乙"], tints["charge"]["甲"]
+    rose = tints["brake"]["丙"]
+    assert tints["synced"]
+    for rgb_gain in (source, accent, rose):
+        assert len(rgb_gain) == 4 and all(0 <= channel <= 1 for channel in rgb_gain[:3])
+        assert .30 <= rgb_gain[3] <= 1.30 + 1e-6
+    assert source[2] > source[0] and rose[0] > rose[2] > rose[1]
+    assert source[3] > rose[3]
+    assert accent[:3] == pytest.approx([.55, .78, 1])
+    assert tints["brake"]["甲"] == pytest.approx(accent)
+    assert tints["cruise"][0] < source[0] and tints["cruise"][3] == pytest.approx(source[3])
+    assert tints["reveal"]["丙"] == pytest.approx(rose)
     tails, heads = zip(*result["radii"])
     assert all(tail < head for tail, head in zip(tails, heads))
     assert 0 < heads[0] < heads[1] < heads[2] < 1
