@@ -5,10 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <title>深空摄影 · 3D 漫游</title>
+  <link rel="icon" href="data:,">
   <style>
     * { box-sizing: border-box }
     html, body { margin: 0; width: 100%; height: 100%; overflow: hidden }
-    body { background: #090c10 url(underlay.webp) center/cover no-repeat; color: #f3f5f5;
+    body { background: #05070b; color: #f3f5f5;
       font: 14px/1.5 system-ui, sans-serif }
     canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab }
     canvas:active { cursor: grabbing }
@@ -22,6 +23,14 @@
       border-radius: 6px; padding: 6px 10px; cursor: pointer; pointer-events: auto }
     button[aria-pressed="true"] { background: #d1e8ea; border-color: #d1e8ea; color: #102027 }
     button:disabled { opacity: .5; cursor: default }
+    :focus-visible { outline: 2px solid #d2e7ff; outline-offset: 3px }
+    #destinations { gap: 8px; margin: 0 0 14px }
+    #destinations button { min-height: 44px; background: #0a101be8; border-color: #485668;
+      color: #d8e1ee; padding: 7px 13px }
+    #destinations button:hover, #destinations button[aria-current="true"] {
+      border-color: var(--target-accent, #b7d4f6); color: #fff; background: #182334 }
+    body[data-warp] #hud, body[data-warp] #toggle { visibility: hidden }
+    body[data-warp] canvas { cursor: default }
     input { accent-color: #b8e3e3; vertical-align: middle }
     p { margin: 8px 0 0; color: #d7dedf; font-size: 12px }
     #toggle { position: absolute; top: max(12px, env(safe-area-inset-top)); right: max(12px, env(safe-area-inset-right)) }
@@ -35,6 +44,7 @@
   <div id="notice" role="status">正在载入星云…</div>
   <section id="hud">
     <h1 id="name"></h1>
+    <nav id="destinations" aria-label="跃迁目标" hidden></nav>
     <nav aria-label="漫游控制">
       <button id="tour" aria-pressed="false">自动巡航</button>
       <button id="free" aria-pressed="false">自由探索</button>

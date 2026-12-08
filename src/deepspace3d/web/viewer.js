@@ -169,12 +169,17 @@ void main() {
 }
 `;
 const resolveFS = cameraGLSL + surfaceGLSL + `
-uniform sampler2D cloudImage, starImage;
+uniform sampler2D cloudImage, starImage, warpImage;
 uniform float opticalScale;
 uniform float closeup_sharpen, zoom_factor;
 uniform vec4 grade;
+uniform vec2 flight;
 in vec2 ndc;
 out vec4 color;
+vec3 shoulder(vec3 light) {
+    vec3 excess = max(light - 0.76, 0.0);
+    return min(light, 0.76) + 0.24 * (1.0 - exp(-excess / 0.24));
+}
 float neighbor_luma(ivec2 pixel, float center) {
     ivec2 last = textureSize(cloudImage,0) - ivec2(1);
     vec4 sum = texelFetch(cloudImage,clamp(pixel,ivec2(0),last),0);
@@ -183,6 +188,10 @@ float neighbor_luma(ivec2 pixel, float center) {
 }
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
+    if (flight.x == 0.0) {
+        color = vec4(shoulder(texelFetch(warpImage,pixel,0).rgb),1);
+        return;
+    }
     vec4 sum = texelFetch(cloudImage,pixel,0);
     vec3 light = sum.rgb/(opticalScale*max(0.035,sum.a));
     if (sum.a < 0.035) {
@@ -206,7 +215,75 @@ void main() {
     vec3 rgb = 1.0-clamp(exp(-max(light,vec3(0)))*(1.0-stars),0.0,1.0);
     rgb = (rgb*grade.x-0.5)*grade.y+0.5;
     rgb = clamp(mix(vec3(dot(rgb,vec3(0.299,0.587,0.114))),rgb,grade.z),0.0,1.0);
-    color = vec4(rgb+grade.w*vec3(0.42,0.08,-0.46)*rgb*(1.0-rgb),1);
+    rgb += grade.w*vec3(0.42,0.08,-0.46)*rgb*(1.0-rgb);
+    if (flight.x < 1.0) {
+        vec3 ray = axes * vec3(ndc/lens,1);
+        vec2 uv = photoUV(eye + ray*(-eye.z/min(-1e-6,ray.z)));
+        float edge = smoothstep(0.0,0.17,0.5-max(abs(uv.x-0.5),abs(uv.y-0.5)));
+        rgb *= flight.x * mix(edge,1.0,flight.x);
+    }
+    if (flight.y > 0.0) {
+        vec3 combined = rgb + texelFetch(warpImage,pixel,0).rgb;
+        rgb = mix(combined,shoulder(combined),flight.y);
+    }
+    color = vec4(rgb,1);
+}
+`;
+
+const warpVS = `
+layout(location=0) in vec3 corridorStar;
+layout(location=1) in float size;
+layout(location=2) in vec3 baseRGB;
+uniform vec2 viewport, flightLens;
+uniform float warpDistance, warpIntensity, corridorLength;
+out vec2 needle;
+flat out float radius, doppler, brightness, stretched;
+flat out vec3 starColor;
+void main() {
+    float z = mod(corridorStar.z - warpDistance, corridorLength) - corridorLength;
+    float streakLen = 14.0 * pow(warpIntensity, 1.85) * (0.68 + 0.32 * size);
+    vec2 head = corridorStar.xy * flightLens / max(-z,0.06);
+    vec2 tail = corridorStar.xy * flightLens / (max(-z,0.06) + streakLen);
+    vec2 velocity = (head-tail) * viewport * 0.5;
+    vec2 tangent = normalize(corridorStar.xy);
+    if (dot(velocity,velocity) > 1e-6) tangent = normalize(velocity);
+    vec2 normal = vec2(-tangent.y,tangent.x);
+    float along = float(gl_VertexID & 1);
+    float across = 2.0 * float(gl_VertexID >> 1) - 1.0;
+    radius = length(tail * vec2(viewport.x / viewport.y,1));
+    float width = mix(0.79,1.46,size) + 0.25*smoothstep(0.7,1.7,radius)*warpIntensity;
+    vec2 pixelOffset = width * (across*normal + (2.0*along-1.0)*tangent);
+    gl_Position = vec4(mix(tail,head,along) + 2.0*pixelOffset/viewport,0,1);
+    needle = vec2(along,across);
+    stretched = smoothstep(1.0,10.0,length(velocity));
+    float mu = -z / length(vec3(corridorStar.xy,z));
+    float beta = 0.91 * warpIntensity;
+    float shift = sqrt(1.0-beta*beta) / (1.0-beta*mu);
+    doppler = smoothstep(1.0,2.8,shift);
+    brightness = (0.15 + 1.15*pow(size,2.7)) * smoothstep(0.06,0.5,-z) *
+                 (1.0-0.85*smoothstep(0.79*corridorLength,corridorLength,-z));
+    starColor = baseRGB;
+}
+`;
+const warpFS = `
+uniform float warpIntensity, warpVisibility;
+in vec2 needle;
+flat in float radius, doppler, brightness, stretched;
+flat in vec3 starColor;
+out vec4 color;
+void main() {
+    float u = needle.x, v = needle.y;
+    float offset = 2.0*u-1.0;
+    float point = exp(-6.0*offset*offset);
+    float streak = pow(u,1.65) * (1.0-smoothstep(0.94,1.0,u));
+    float core = exp(-6.0*v*v) * mix(point,streak,stretched);
+    vec3 ice = vec3(0.62,0.84,1.0);
+    vec3 spectral = mix(starColor,ice,0.72 * warpIntensity * (0.58 + 0.42*doppler));
+    float prism = smoothstep(0.30,0.85,radius) * warpIntensity * stretched;
+    spectral = mix(spectral,vec3(1.0,0.43,0.19),0.30*prism*(1.0-smoothstep(0.12,0.48,u)));
+    spectral = mix(spectral,vec3(0.52,0.83,1.0),0.52*prism*smoothstep(0.58,0.91,u));
+    float vignette = 1.0-0.26*smoothstep(0.8,1.85,radius)*warpIntensity;
+    color = vec4(spectral * core * brightness * vignette * warpVisibility,0);
 }
 `;
 
@@ -248,35 +325,60 @@ function grid(gl, aspect, edge, overscan) {
         }
     }
     const vao = gl.createVertexArray();
+    const vertexBuffer = gl.createBuffer(), indexBuffer = gl.createBuffer();
     gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+    gl.bindBuffer(gl.ARRAY_BUFFER,vertexBuffer);
     gl.bufferData(gl.ARRAY_BUFFER,uv,gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,gl.createBuffer());
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,indexBuffer);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,indices,gl.STATIC_DRAW);
     gl.bindVertexArray(null);
-    return {vao,count:indices.length};
+    return {vao,buffers:[vertexBuffer,indexBuffer],count:indices.length};
 }
 
 function starGeometry(gl, bytes, layout, sprite) {
     const {byte_offset, stride_bytes, count} = layout;
-    const vao = gl.createVertexArray();
-    gl.bindVertexArray(vao);
     const rows = new Uint8Array(bytes,byte_offset,stride_bytes*count);
-    gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+    return instanceGeometry(gl, rows, stride_bytes, count, sprite?4:3, sprite);
+}
+
+function instanceGeometry(gl, rows, stride, count, components, sprite=false) {
+    const vao = gl.createVertexArray(), buffer = gl.createBuffer();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
     gl.bufferData(gl.ARRAY_BUFFER,rows,gl.STATIC_DRAW);
-    for (const [index,size,offset] of [[0,3,0],[1,1,12],[2,sprite?4:3,16]]) {
+    for (const [index,size,offset] of [[0,3,0],[1,1,12],[2,components,16]]) {
         gl.enableVertexAttribArray(index);
-        gl.vertexAttribPointer(index,size,gl.FLOAT,false,stride_bytes,offset);
+        gl.vertexAttribPointer(index,size,gl.FLOAT,false,stride,offset);
         gl.vertexAttribDivisor(index,1);
     }
     gl.bindVertexArray(null);
-    return {vao,count,sprite};
+    return {vao,buffers:[buffer],count,sprite};
 }
 
-async function resource(path) {
-    const response = await fetch(path);
+const corridorLength = 25;
+function warpGeometry(gl) {
+    let seed = 0xad2913cf;
+    function random() {
+        seed = (Math.imul(seed,1664525)+1013904223) >>> 0;
+        return seed / 4294967296;
+    }
+    const count = 2400, rows = new Float32Array(count*7);
+    for (let i=0; i<count; ++i) {
+        const angle = random()*2*Math.PI;
+        // A hollow center and more near-axis stars than a uniform cross-section.
+        const radius = mix(0.92,10.6,random()**1.65);
+        const size = random()**1.4;
+        const tint = random();
+        rows.set([radius*Math.cos(angle),radius*Math.sin(angle),corridorLength*random(),size,
+                  mix(0.70,1.00,tint),mix(0.85,0.70,tint),mix(1.00,0.43,tint)],i*7);
+    }
+    return instanceGeometry(gl,rows,28,count,3);
+}
+
+async function resource(path, signal) {
+    const response = await fetch(path,{signal});
     if (!response.ok) throw Error("读取失败：" + path);
     return response;
 }
@@ -292,17 +394,27 @@ function texture(gl, unit, filter) {
     return tex;
 }
 
-async function renderer(gl, scene) {
-    const cloud = program(gl,cloudVS,cloudFS);
-    const stars = program(gl,starVS,starFS);
-    const resolve = program(gl,screenVS,resolveFS);
-    const sources = [
-        ["geometryMap","geometry.png"], ["underlay","underlay.webp"], ["foreground","foreground.webp"],
-        ["alphaMap","foreground_alpha.png"], ["dustMap","dust.png"], ["atlas","sprites.webp"]
-    ];
+const sceneSamplers = ["geometryMap","underlay","foreground","alphaMap","dustMap","atlas"];
+async function loadTarget(gl, target) {
+    const base = new URL(target ? target.path.replace(/\/$/,"")+"/" : "./",document.baseURI);
+    const manifest = await fetch(new URL("manifest.json",base));
+    const legacy = !target && manifest.status===404;
+    if (!legacy && !manifest.ok) throw Error("读取失败：manifest.json");
+    const scene = await (legacy ? await resource(new URL("scene.json",base)) : manifest).json();
+    const names = [legacy?"geometry.png":"geometry.webp", "underlay.webp", "foreground.webp",
+                   legacy?"foreground_alpha.png":"alpha.webp", legacy?"dust.png":"dust.webp", "sprites.webp"];
+    const textures = [], meshes = {}, geometry = [];
+    const controller = new AbortController();
+    function destroy() {
+        for (const tex of textures) gl.deleteTexture(tex);
+        for (const {vao,buffers} of [...geometry,...Object.values(meshes)]) {
+            gl.deleteVertexArray(vao);
+            for (const buffer of buffers) gl.deleteBuffer(buffer);
+        }
+    }
     const maxEdge = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-    await Promise.all(sources.map(async ([,file],unit) => {
-        const blob = await (await resource(file)).blob();
+    async function upload(file,unit) {
+        const blob = await (await resource(new URL(file,base),controller.signal)).blob();
         // The geometry texture's fourth channel is data. Keep RGB even when A is zero.
         const options = {premultiplyAlpha:"none",colorSpaceConversion:"none"};
         let bitmap = await createImageBitmap(blob,options);
@@ -313,45 +425,112 @@ async function renderer(gl, scene) {
             bitmap.close();
             bitmap = await createImageBitmap(blob,{...options,resizeWidth:width,resizeHeight:height});
         }
-        texture(gl,unit,gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,bitmap);
-        bitmap.close();
-    }));
-    const bytes = await (await resource("stars.bin")).arrayBuffer();
-    const geometry = [
-        starGeometry(gl,bytes,scene.stars_layout.points,false),
-        starGeometry(gl,bytes,scene.stars_layout.sprites,true)
-    ];
-    const ranges = ["main_depth","main_thickness","front_depth","front_thickness"].map(k => scene.geometry_ranges[k]);
-    const grade = scene.post_process;
+        try {
+            if (gl.isContextLost()) throw Error("图形上下文已中断");
+            textures[unit] = texture(gl,unit,gl.LINEAR);
+            gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,bitmap);
+            if (gl.getError() !== gl.NO_ERROR) throw Error("无法上传纹理："+file);
+        } finally { bitmap.close(); }
+    }
+    try {
+        // Wait for every upload to settle before reclaiming partial GPU assets.
+        let failure;
+        const [starBytes] = await Promise.allSettled([
+            resource(new URL("stars.bin",base),controller.signal).then(response => response.arrayBuffer()),
+            ...names.map(upload)
+        ].map(task => task.catch(error => {
+            failure ??= error;
+            controller.abort();
+            throw error;
+        })));
+        if (failure) throw failure;
+        geometry.push(starGeometry(gl,starBytes.value,scene.stars_layout.points,false));
+        geometry.push(starGeometry(gl,starBytes.value,scene.stars_layout.sprites,true));
+        meshes.desktop = grid(gl,scene.aspect,200,scene.overscan);
+        meshes.mobile = grid(gl,scene.aspect,108,scene.overscan);
+        gl.bindBuffer(gl.ARRAY_BUFFER,null);
+        const ranges = ["main_depth","main_thickness","front_depth","front_thickness"].map(k => scene.geometry_ranges[k]);
+        const profiles = Object.fromEntries(Object.entries(scene.slice_profiles).map(([tier,slices]) => [
+            tier, [...slices.filter(s => !s[2]).sort((a,b) => a[1]-b[1]), ...slices.filter(s => s[2])]
+        ]));
+        if (gl.getError() !== gl.NO_ERROR) throw Error("无法上传场景几何");
+        if (target) await waitForGPU(gl);
+        return {scene,target,textures,meshes,geometry,ranges,profiles,destroy};
+    } catch (error) {
+        destroy();
+        throw error;
+    }
+}
+
+async function waitForGPU(gl) {
+    const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
+    if (!fence) throw Error("无法同步 GPU 上传");
+    gl.flush();
+    try {
+        while (true) {
+            const status = gl.clientWaitSync(fence,0,0);
+            if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) return;
+            if (status === gl.WAIT_FAILED || gl.isContextLost()) throw Error("GPU 上传中断");
+            await new Promise(done => setTimeout(done,16));
+        }
+    } finally { gl.deleteSync(fence); }
+}
+
+function renderer(gl, galleryMode) {
+    const cloud = program(gl,cloudVS,cloudFS);
+    const stars = program(gl,starVS,starFS);
+    const resolve = program(gl,screenVS,resolveFS);
+    const warpProg = galleryMode ? program(gl,warpVS,warpFS) : null;
+    const corridor = galleryMode ? warpGeometry(gl) : null;
     for (const {handle,u} of [cloud,stars,resolve]) {
         gl.useProgram(handle);
-        [...sources.map(s => s[0]),"cloudImage","starImage"].forEach((name,unit) => {
+        [...sceneSamplers,"cloudImage","starImage","warpImage"].forEach((name,unit) => {
             if (name in u) gl.uniform1i(u[name],unit);
         });
-        gl.uniform1f(u.home,scene.home_z);
-        gl.uniform1f(u.aspect,scene.aspect);
-        if (u.closeup_sharpen) gl.uniform1f(u.closeup_sharpen,grade.closeup_sharpen ?? 0);
-        if (u.micro_filament) gl.uniform1f(u.micro_filament,grade.micro_filament ?? 0);
-        if (u.rangeMin) {
-            gl.uniform4fv(u.rangeMin,ranges.map(r => r.min));
-            gl.uniform4fv(u.rangeMax,ranges.map(r => r.max));
+    }
+    let configuredScene;
+    function configure({scene,ranges}) {
+        if (configuredScene === scene) return;
+        configuredScene = scene;
+        const grade = scene.post_process;
+        for (const {handle,u} of [cloud,stars,resolve]) {
+            gl.useProgram(handle);
+            gl.uniform1f(u.home,scene.home_z);
+            gl.uniform1f(u.aspect,scene.aspect);
+            if (u.closeup_sharpen) gl.uniform1f(u.closeup_sharpen,grade.closeup_sharpen ?? 0);
+            if (u.micro_filament) gl.uniform1f(u.micro_filament,grade.micro_filament ?? 0);
+            if (u.rangeMin) {
+                gl.uniform4fv(u.rangeMin,ranges.map(r => r.min));
+                gl.uniform4fv(u.rangeMax,ranges.map(r => r.max));
+            }
+        }
+        gl.uniform4f(resolve.u.grade,grade.exposure,grade.contrast,grade.saturation,grade.temperature);
+    }
+    function drawWarp(flight, viewport) {
+        const {handle,u} = warpProg;
+        const focal = 1 / Math.tan(rad*flight.fov/2);
+        gl.bindFramebuffer(gl.FRAMEBUFFER,targets[2].fb);
+        gl.clearColor(0,0,0,0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        if (flight.visibility > 0) {
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.ONE,gl.ONE);
+            gl.useProgram(handle);
+            gl.uniform2f(u.viewport,allocatedWidth,allocatedHeight);
+            gl.uniform2f(u.flightLens,focal/viewport,focal);
+            gl.uniform1f(u.warpDistance,flight.distance);
+            gl.uniform1f(u.warpIntensity,flight.intensity);
+            gl.uniform1f(u.warpVisibility,flight.visibility);
+            gl.uniform1f(u.corridorLength,corridorLength);
+            gl.bindVertexArray(corridor.vao);
+            gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,corridor.count);
         }
     }
-    gl.uniform4f(resolve.u.grade,grade.exposure,grade.contrast,grade.saturation,grade.temperature);
-    const small = () => matchMedia("(pointer: coarse), (max-width: 700px)").matches;
-    // scene.json carries the desktop renderer's normalized core and halo.
-    // Sum the faint additive layers first, preserving foreground compositing order.
-    const profiles = Object.fromEntries(Object.entries(scene.slice_profiles).map(([tier, slices]) => [
-        tier, [...slices.filter(s => !s[2]).sort((a,b) => a[1]-b[1]), ...slices.filter(s => s[2])]
-    ]));
+    const smallScreen = matchMedia("(pointer: coarse), (max-width: 700px)");
     const homeProfile = [[0,1,0],[0,1,1]];
-    const meshes = {
-        desktop:grid(gl,scene.aspect,200,scene.overscan),
-        mobile:grid(gl,scene.aspect,108,scene.overscan)
-    };
     const floating = gl.getExtension("EXT_color_buffer_float");
-    const targets = [6,7].map(unit => ({unit,tex:texture(gl,unit,gl.NEAREST),fb:gl.createFramebuffer()}));
+    const targets = (galleryMode?[6,7,8]:[6,7])
+        .map(unit => ({unit,tex:texture(gl,unit,gl.NEAREST),fb:gl.createFramebuffer()}));
     let allocatedWidth = 0, allocatedHeight = 0, opticalScale = 1;
     function allocate(w,h,useFloat) {
         let ok = true;
@@ -368,13 +547,18 @@ async function renderer(gl, scene) {
     }
     function resize() {
         const w = Math.max(1,canvas.clientWidth), h = Math.max(1,canvas.clientHeight);
-        const scale = Math.min(devicePixelRatio||1,(small()?960:1920)/Math.max(w,h));
+        const scale = Math.min(devicePixelRatio||1,(smallScreen.matches?960:1920)/Math.max(w,h));
         const width = Math.max(1,Math.round(w*scale)), height = Math.max(1,Math.round(h*scale));
         if (width!==allocatedWidth || height!==allocatedHeight) {
             canvas.width = width;
             canvas.height = height;
             const hdr = floating && allocate(width,height,true);
             if (!hdr && !allocate(width,height,false)) throw Error("无法创建渲染缓冲区");
+            if (!galleryMode) {
+                // Complete every active sampler even when the warp branch is idle.
+                gl.activeTexture(gl.TEXTURE0+8);
+                gl.bindTexture(gl.TEXTURE_2D,targets[1].tex);
+            }
             opticalScale = hdr ? 1 : 0.25;
             allocatedWidth = width;
             allocatedHeight = height;
@@ -382,8 +566,13 @@ async function renderer(gl, scene) {
         }
         return width/height;
     }
-    function draw(camera) {
-        const tier = small() ? "mobile" : "desktop";
+    function draw(state, camera, flight) {
+        const {scene,meshes,geometry,profiles,textures} = state;
+        configure(state);
+        // The receding/revealing cloud covers a fraction of the viewport.
+        // Restore full geometry and slices as it comes back into view.
+        const distant = flight && camera.eye[2] > 1.65*scene.home_z && flight.sceneAlpha < 0.85;
+        const tier = smallScreen.matches || distant ? "mobile" : "desktop";
         const mesh = meshes[tier];
         const {right,up,forward} = basis(camera);
         function use({handle,u}) {
@@ -394,35 +583,44 @@ async function renderer(gl, scene) {
             if (u.zoom_factor) gl.uniform1f(u.zoom_factor,scene.home_z / Math.max(0.05,Math.abs(camera.eye[2])));
             if (u.opticalScale) gl.uniform1f(u.opticalScale,opticalScale);
         }
-        gl.bindFramebuffer(gl.FRAMEBUFFER,targets[0].fb);
-        gl.clearColor(0,0,0,0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.enable(gl.BLEND);
-        gl.enable(gl.CULL_FACE);
-        use(cloud);
-        gl.bindVertexArray(mesh.vao);
-        const [x,y,z] = camera.eye;
-        const atHome = x===0 && y===0 && Math.fround(z)===Math.fround(scene.home_z);
-        for (const slice of (atHome ? homeProfile : profiles[tier])) {
-            gl.blendFunc(gl.ONE,slice[2]?gl.ONE_MINUS_SRC_ALPHA:gl.ONE);
-            gl.uniform3fv(cloud.u.slice,slice);
-            gl.drawElements(gl.TRIANGLES,mesh.count,gl.UNSIGNED_SHORT,0);
+        const sceneAlpha = flight?.sceneAlpha ?? 1;
+        if (sceneAlpha > 0) {
+            textures.forEach((tex,unit) => {
+                gl.activeTexture(gl.TEXTURE0+unit);
+                gl.bindTexture(gl.TEXTURE_2D,tex);
+            });
+            gl.bindFramebuffer(gl.FRAMEBUFFER,targets[0].fb);
+            gl.clearColor(0,0,0,0);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.enable(gl.BLEND);
+            gl.enable(gl.CULL_FACE);
+            use(cloud);
+            gl.bindVertexArray(mesh.vao);
+            const [x,y,z] = camera.eye;
+            const atHome = x===0 && y===0 && Math.fround(z)===Math.fround(scene.home_z);
+            for (const slice of (atHome ? homeProfile : profiles[tier])) {
+                gl.blendFunc(gl.ONE,slice[2]?gl.ONE_MINUS_SRC_ALPHA:gl.ONE);
+                gl.uniform3fv(cloud.u.slice,slice);
+                gl.drawElements(gl.TRIANGLES,mesh.count,gl.UNSIGNED_SHORT,0);
+            }
+            gl.disable(gl.CULL_FACE);
+            gl.bindFramebuffer(gl.FRAMEBUFFER,targets[1].fb);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.blendFunc(gl.ONE,gl.ONE);
+            use(stars);
+            for (const batch of geometry) {
+                if (!batch.count) continue;
+                gl.uniform1i(stars.u.sprite,Number(batch.sprite));
+                gl.bindVertexArray(batch.vao);
+                gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,batch.count);
+            }
         }
-        gl.disable(gl.CULL_FACE);
-        gl.bindFramebuffer(gl.FRAMEBUFFER,targets[1].fb);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.blendFunc(gl.ONE,gl.ONE);
-        use(stars);
-        for (const batch of geometry) {
-            if (!batch.count) continue;
-            gl.uniform1i(stars.u.sprite,Number(batch.sprite));
-            gl.bindVertexArray(batch.vao);
-            gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,batch.count);
-        }
+        if (flight) drawWarp(flight,camera.viewport);
         gl.disable(gl.BLEND);
         gl.bindFramebuffer(gl.FRAMEBUFFER,null);
         gl.bindVertexArray(null);
         use(resolve);
+        gl.uniform2f(resolve.u.flight,sceneAlpha,flight?.visibility ?? 0);
         gl.drawArrays(gl.TRIANGLES,0,3);
     }
     return {resize,draw};
@@ -484,20 +682,77 @@ function report(error) {
     $("toggle").hidden = true;
     $("notice").hidden = false;
     $("notice").textContent = location.protocol==="file:" ?
-        "请按 EMBED_README.txt 中的方法启动本地预览。" : "三维预览暂不可用 · "+error.message;
+        "请使用本地 HTTP 预览入口打开此页面。" : "三维预览暂不可用 · "+error.message;
+}
+
+async function discoverGallery() {
+    const response = await fetch("gallery.json");
+    if (response.status === 404) return null;
+    if (!response.ok) throw Error("读取失败：gallery.json");
+    const gallery = await response.json();
+    if (gallery.version !== 1 || !Array.isArray(gallery.targets) || !gallery.targets.length ||
+        gallery.targets.some(target => !target || typeof target.id !== "string" ||
+            typeof target.name !== "string" || typeof target.path !== "string")) {
+        throw Error("画廊目录格式无效");
+    }
+    return gallery;
+}
+
+const chargeSeconds = 0.50, sprintSeconds = 1.65, brakeSeconds = 0.85, sprintFov = 78;
+function smooth(start,end,value) {
+    const t = clamp((value-start)/(end-start),0,1);
+    return t*t*(3-2*t);
+}
+
+function poseBetween(a,b,t) {
+    const angle = (x,y) => x + t*Math.atan2(Math.sin(y-x),Math.cos(y-x));
+    return {
+        eye:a.eye.map((value,i) => mix(value,b.eye[i],t)),
+        yaw:angle(a.yaw,b.yaw),pitch:angle(a.pitch,b.pitch),roll:angle(a.roll,b.roll),
+        fov:mix(a.fov,b.fov,t),frameAspect:mix(a.frameAspect,b.frameAspect,t)
+    };
 }
 
 async function start() {
     const gl = canvas.getContext("webgl2",{alpha:false,antialias:false,depth:false,stencil:false});
     if (!gl) throw Error("此浏览器未启用 WebGL2");
-    const scene = await (await resource("scene.json")).json();
-    const gpu = await renderer(gl,scene);
-    document.title = scene.sample_name+" · 深空漫游";
-    $("name").textContent = scene.sample_name;
-    const home = () => ({eye:[0,0,scene.home_z],yaw:0,pitch:0,roll:0,fov:scene.fov_y_deg,frameAspect:scene.aspect});
+    const gallery = await discoverGallery();
+    const targets = new Map(gallery?.targets.map(target => [target.id,target]));
+    const requested = new URLSearchParams(location.search).get("target");
+    let active = await loadTarget(gl,targets.get(requested) ?? targets.get(gallery?.default) ?? gallery?.targets[0]);
+    let scene = active.scene;
+    const gpu = renderer(gl,Boolean(gallery));
+    const home = (z=scene.home_z) => ({eye:[0,0,z],yaw:0,pitch:0,roll:0,fov:scene.fov_y_deg,frameAspect:scene.aspect});
     let camera = home(), viewport = gpu.resize(), auto = scene.tour_poses.length>0;
-    let elapsed = 0, previous = null, pending = 0;
+    let elapsed = 0, previous = null, pending = 0, noticeTimer;
+    let warp = null, preferTour = true;
     const keys = new Set(), pointers = new Map();
+    const destinationBar = $("destinations"), buttons = new Map();
+    if (gallery) {
+        for (const target of targets.values()) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = target.name;
+            if (Array.isArray(target.accent) && target.accent.length===3 && target.accent.every(Number.isFinite)) {
+                const rgb = target.accent.map(channel => Math.round(255*clamp(channel,0,1)));
+                button.style.setProperty("--target-accent",`rgb(${rgb.join(" ")})`);
+            }
+            button.onclick = () => requestWarp(target.id);
+            buttons.set(target.id,button);
+            destinationBar.append(button);
+        }
+        destinationBar.hidden = false;
+        window.addEventListener("message",event => {
+            if (event.data?.type === "warpTo") requestWarp(event.data.target);
+        });
+    }
+    function updateHUD() {
+        const name = active.target?.name ?? scene.sample_name;
+        document.title = name+" · 深空漫游";
+        $("name").textContent = name;
+        $("tour").disabled = !scene.tour_poses.length;
+        for (const [id,button] of buttons) button.setAttribute("aria-current",String(id===active.target.id));
+    }
     function fit(pose) {
         pose.viewport = viewport;
         pose.lens = Math.max(1,viewport/pose.frameAspect)/Math.tan(rad*pose.fov/2);
@@ -537,15 +792,121 @@ async function start() {
     function wake() {
         if (!pending && !document.hidden) pending=requestAnimationFrame(frame);
     }
+    function warpPhase(flight, phase) {
+        flight.phase = phase;
+        flight.time = 0;
+        document.body.dataset.warp = phase;
+    }
+    function finishWarp() {
+        warp = null;
+        delete document.body.dataset.warp;
+        destinationBar.removeAttribute("aria-busy");
+        for (const button of buttons.values()) button.removeAttribute("aria-disabled");
+    }
+    function requestWarp(id) {
+        const target = typeof id === "string" && targets.get(id);
+        if (!target || target === active.target || warp) return;
+        const focused = destinationBar.contains(document.activeElement);
+        const from = camera;
+        const away = {...home(scene.home_z*8), fov:sprintFov};
+        const flight = {from,away,focused,time:0,distance:0,intensity:0,visibility:0,sceneAlpha:1,fov:from.fov};
+        warp = flight;
+        clearInput();
+        clearTimeout(noticeTimer);
+        $("notice").hidden = true;
+        destinationBar.setAttribute("aria-busy","true");
+        for (const button of buttons.values()) button.setAttribute("aria-disabled","true");
+        warpPhase(flight,"charge");
+        loadTarget(gl,target).then(state => {
+            flight.ready = state;
+            wake();
+        }).catch(error => {
+            flight.error = error;
+            wake();
+        });
+        wake();
+    }
+    function arrive(flight) {
+        const old = active;
+        active = flight.ready;
+        scene = active.scene;
+        old.destroy();
+        elapsed = 0;
+        auto = preferTour && scene.tour_poses.length > 0;
+        const first = auto ? fit(tourAt(scene,0)) : null;
+        flight.end = first && (!$("safe").checked || insideBounds(scene,first)) ? first : fit(home());
+        flight.reveal = {...home(scene.home_z*7),fov:sprintFov,frameAspect:flight.end.frameAspect};
+        updateHUD();
+        updateMode();
+    }
+    function warpFrame(dt) {
+        const flight = warp;
+        flight.time += dt;
+        if (flight.error && flight.phase !== "recover") {
+            flight.reveal = flight.pose ?? flight.from;
+            flight.end = flight.from;
+            flight.resumeAlpha = flight.sceneAlpha;
+            flight.resumeIntensity = flight.intensity;
+            flight.resumeVisibility = flight.visibility;
+            warpPhase(flight,"recover");
+            $("notice").textContent = "目标暂未载入 · 请重试";
+            $("notice").hidden = false;
+            noticeTimer = setTimeout(() => { $("notice").hidden = true; },5200);
+        }
+        if (flight.phase === "charge" && flight.time >= chargeSeconds) warpPhase(flight,"sprint");
+        if (flight.phase === "sprint" && flight.time >= sprintSeconds && flight.ready) {
+            arrive(flight);
+            warpPhase(flight,"brake");
+        }
+        if (flight.phase === "charge") {
+            const t = clamp(flight.time/chargeSeconds,0,1);
+            flight.pose = poseBetween(flight.from,flight.away,t**1.6);
+            const tight = Math.min(39,flight.from.fov-3);
+            flight.pose.fov = mix(flight.from.fov,tight,smooth(0,0.32,t))
+                + (sprintFov-tight)*smooth(0.32,1,t);
+            flight.sceneAlpha = 1-smooth(0.34,1,t);
+            flight.intensity = flight.visibility = 0.35*smooth(0.08,1,t);
+        } else if (flight.phase === "sprint") {
+            flight.pose = flight.away;
+            flight.sceneAlpha = 0;
+            flight.intensity = flight.visibility = mix(0.35,1,smooth(0,0.18,flight.time));
+        } else {
+            const t = clamp(flight.time/brakeSeconds,0,1);
+            const recovering = flight.phase === "recover";
+            flight.pose = poseBetween(flight.reveal,flight.end,smooth(0,1,t));
+            flight.pose.fov = mix(flight.reveal.fov,flight.end.fov,smooth(0,0.74,t));
+            flight.sceneAlpha = mix(recovering?flight.resumeAlpha:0,1,smooth(0.04,0.89,t));
+            flight.intensity = (recovering?flight.resumeIntensity:1)*(1-smooth(0,0.22,t));
+            flight.visibility = (recovering?flight.resumeVisibility:1)*(1-smooth(0.09,0.72,t));
+            if (t===1) {
+                camera = fit(flight.end);
+                finishWarp();
+                if (flight.focused && document.activeElement === document.body) {
+                    buttons.get(active.target.id).focus({preventScroll:true});
+                }
+                return null;
+            }
+        }
+        flight.fov = flight.pose.fov;
+        flight.distance = (flight.distance + dt*(0.65+33*flight.intensity**1.5)) % corridorLength;
+        return flight;
+    }
     function frame(now) {
         pending=0;
         if (gl.isContextLost()) return;
         try {
             viewport=gpu.resize();
             fit(camera);
-            if (!safe()) camera=fit(home());
             const dt=previous===null ? 0 : Math.max(0,(now-previous)/1000);
             previous=now;
+            if (warp) {
+                const flight = warpFrame(dt);
+                gpu.draw(active,flight?fit(flight.pose):camera,flight);
+                if (warp || auto) wake();
+                else previous=null;
+                return;
+            }
+            if (!safe()) camera=fit(home());
             if (auto) {
                 elapsed=(elapsed+dt)%scene.tour_duration_sec;
                 const requested=fit(tourAt(scene,elapsed/scene.tour_duration_sec));
@@ -556,16 +917,19 @@ async function start() {
                 move(keys.has("KeyW")-keys.has("KeyS"),keys.has("KeyD")-keys.has("KeyA"),
                      keys.has("KeyQ")-keys.has("KeyE"),0.65*Math.min(dt,0.08)*(keys.has("Shift")?3:1));
             }
-            gpu.draw(camera);
-            $("notice").hidden=true;
+            gpu.draw(active,camera,null);
             if (auto || keys.size) wake();
             else previous=null;
         } catch (error) { report(error); }
     }
-    function mode(value) {
-        auto=value;
+    function updateMode() {
         $("tour").setAttribute("aria-pressed",String(auto));
         $("free").setAttribute("aria-pressed",String(!auto));
+    }
+    function mode(value) {
+        preferTour=value;
+        auto=value && scene.tour_poses.length>0;
+        updateMode();
         wake();
     }
     function reset() {
@@ -573,11 +937,10 @@ async function start() {
         camera=fit(home());
         mode(false);
     }
-    $("tour").disabled=!scene.tour_poses.length;
-    $("tour").onclick=() => { keys.clear(); elapsed=0; previous=null; mode(true); canvas.focus(); };
-    $("free").onclick=() => { mode(false); canvas.focus(); };
-    $("reset").onclick=() => { reset(); canvas.focus(); };
-    $("safe").onchange=() => { if (!safe()) camera=fit(home()); wake(); canvas.focus(); };
+    $("tour").onclick=() => { if (!warp) { keys.clear(); elapsed=0; previous=null; mode(true); canvas.focus(); } };
+    $("free").onclick=() => { if (!warp) { mode(false); canvas.focus(); } };
+    $("reset").onclick=() => { if (!warp) { reset(); canvas.focus(); } };
+    $("safe").onchange=() => { if (!warp) { if (!safe()) camera=fit(home()); wake(); canvas.focus(); } };
     $("toggle").onclick=() => {
         const hud=$("hud");
         hud.hidden=!hud.hidden;
@@ -586,7 +949,7 @@ async function start() {
         canvas.focus();
     };
     window.addEventListener("keydown",e => {
-        if (e.ctrlKey || e.metaKey || e.altKey || e.code==="Tab") return;
+        if (warp || e.ctrlKey || e.metaKey || e.altKey || e.code==="Tab") return;
         if (e.target.closest("button,input") && ["Space","Enter"].includes(e.code)) return;
         mode(false);
         const key=e.code.startsWith("Shift")?"Shift":e.code;
@@ -605,6 +968,7 @@ async function start() {
         else wake();
     });
     canvas.addEventListener("pointerdown",e => {
+        if (warp) return;
         mode(false);
         canvas.focus();
         canvas.setPointerCapture(e.pointerId);
@@ -627,13 +991,17 @@ async function start() {
         canvas.addEventListener(event,e => pointers.delete(e.pointerId));
     canvas.addEventListener("wheel",e => {
         e.preventDefault();
+        if (warp) return;
         mode(false);
         const pixels=e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?canvas.clientHeight:1);
         move(1,0,0,clamp(-pixels*0.0013,-0.4,0.4));
     },{passive:false});
     window.addEventListener("resize",wake);
     fit(camera);
-    mode(auto);
+    updateHUD();
+    updateMode();
+    $("notice").hidden=true;
+    wake();
 }
 canvas.addEventListener("webglcontextlost",event => {
     event.preventDefault();

@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from .renderers.wgpu_multiplane_renderer import MultiplaneRenderConfig, WgpuMultiplaneRenderer
     from .renderers.wgpu_volume_renderer import VolumeRenderConfig, WgpuVolumeRenderer
     from .stereo_export import StereoExportConfig, export_anaglyph, export_stereo_sbs, export_wiggle_gif
+    from .web_export import GalleryTargetSpec, export_web_gallery
 
 __version__ = "0.1.0"
 
@@ -155,6 +156,8 @@ __all__ = [
     "export_wiggle_gif",
     "BatchJobResult",
     "run_batch_projects",
+    "GalleryTargetSpec",
+    "export_web_gallery",
 ]
 
 
@@ -177,6 +180,8 @@ def __getattr__(name: str):
         from . import stereo_export as renderer
     elif name in ("BatchJobResult", "run_batch_projects"):
         from . import batch_queue as renderer
+    elif name in ("GalleryTargetSpec", "export_web_gallery"):
+        from . import web_export as renderer
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     value = getattr(renderer, name)

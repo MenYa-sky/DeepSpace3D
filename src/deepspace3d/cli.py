@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -15,7 +16,7 @@ from .camera_paths import CAMERA_TEMPLATES
 from .pipeline import CameraExportConfig, VolumeSceneConfig, export_scene_video, prepare_volume_scene
 from .stereo_export import StereoExportConfig, export_anaglyph, export_stereo_sbs, export_wiggle_gif
 from .video_export import ASPECT_PRESETS
-from .web_export import WebExportConfig, export_web_bundle
+from .web_export import GalleryTargetSpec, WebExportConfig, export_web_bundle, export_web_gallery
 from .volume_grid import VOLUME_MODES
 
 
@@ -31,10 +32,15 @@ def _parse_focus(value: str) -> tuple[float, float] | None:
     return x, y
 
 
-def _add_scene_arguments(render: argparse.ArgumentParser) -> None:
-    render.add_argument("--sample", type=Path, required=True, help="Input photo or sample directory")
-    render.add_argument("--starless", type=Path)
-    render.add_argument("--stars", type=Path)
+def _add_scene_arguments(render: argparse.ArgumentParser, *, gallery: bool = False) -> None:
+    if gallery:
+        render.add_argument("--target", nargs=3, action="append", required=True, metavar=("ID", "NAME", "SAMPLE"),
+                            help="Repeat for each target. SAMPLE is a photo or sample directory.")
+        render.set_defaults(sample=None, starless=None, stars=None)
+    else:
+        render.add_argument("--sample", type=Path, required=True, help="Input photo or sample directory")
+        render.add_argument("--starless", type=Path)
+        render.add_argument("--stars", type=Path)
     render.add_argument("--engine", choices=("hd_cloud", "volume_r5"), default="hd_cloud")
     render.add_argument("--depth-range", type=float, default=0.85)
     render.add_argument("--cloud-thickness", type=float, default=0.24)
@@ -73,13 +79,25 @@ def _run_batch(paths: list[Path]) -> int:
     return int(any(result.status == "failed" for result in results))
 
 
+def _camera_config(args):
+    orbit = args.orbit_deg
+    if orbit is None and args.camera == "turntable":
+        orbit = 360.0
+    return CameraExportConfig(
+        args.camera, args.dolly, orbit, args.focus, args.duration, args.fps, args.width, args.out_dir,
+        focus_b_xy=args.focus_b, aspect_preset=args.aspect, also_export_1080p=getattr(args, "also_1080p", False),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     render = sub.add_parser("render", help="Build and export a 3D flythrough")
     web = sub.add_parser("export-web", help="Export an offline WebGL2 viewer to <out-dir>/<sample>_web/")
-    for command in (render, web):
-        _add_scene_arguments(command)
+    gallery = sub.add_parser("export-gallery", help="Export multiple targets with one shared offline WebGL2 viewer")
+    gallery.add_argument("--default-id", help="Initial target ID (defaults to the first target)")
+    for command in (render, web, gallery):
+        _add_scene_arguments(command, gallery=command is gallery)
         templates = CAMERA_TEMPLATES if command is render else tuple(
             mode for mode in CAMERA_TEMPLATES if mode != "starship_voyage"
         )
@@ -90,9 +108,10 @@ def main(argv: list[str] | None = None) -> int:
                              help="Secondary focus for dual_focus in the same nominal-plane coordinates")
         command.add_argument("--duration", type=float, default=10.0)
         command.add_argument("--fps", type=int, default=30)
-    web.add_argument("--max-texture-edge", type=int, default=WebExportConfig().max_texture_edge)
-    web.add_argument("--webp-quality", type=int, default=WebExportConfig().webp_quality)
-    web.add_argument("--auto-tour", action=argparse.BooleanOptionalAction, default=True)
+    for command in (web, gallery):
+        command.add_argument("--max-texture-edge", type=int, default=WebExportConfig().max_texture_edge)
+        command.add_argument("--webp-quality", type=int, default=WebExportConfig().webp_quality)
+        command.add_argument("--auto-tour", action=argparse.BooleanOptionalAction, default=True)
     render.add_argument("--also-1080p", action="store_true", help="Transcode a share MP4 from a larger master")
     stereo = sub.add_parser("stereo", help="Export a stereo PNG or looping Wiggle GIF")
     _add_scene_arguments(stereo)
@@ -129,8 +148,22 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{stage} {done}/{total}", file=sys.stderr, flush=True)
 
     try:
-        if args.command == "export-web" and scene_cfg.engine != "hd_cloud":
+        if args.command in ("export-web", "export-gallery") and scene_cfg.engine != "hd_cloud":
             raise ValueError("请切换到“高清云层”引擎（--engine hd_cloud）再导出网页")
+        if args.command == "export-gallery":
+            camera = _camera_config(args)
+            config = WebExportConfig(args.max_texture_edge, args.webp_quality, args.auto_tour)
+            targets = []
+            for target_id, name, sample in args.target:
+                print(f"准备 {name}", file=sys.stderr, flush=True)
+                prepared = prepare_volume_scene(replace(scene_cfg, sample_path=Path(sample)), on_progress=progress)
+                targets.append(GalleryTargetSpec(target_id, name, prepared, camera))
+            metrics = export_web_gallery(targets, args.out_dir, config, default_id=args.default_id)
+            print(f"Gallery: {metrics['total_bytes'] / 1_000_000:.2f} MB", file=sys.stderr)
+            for target_id, size in metrics["target_bytes"].items():
+                print(f"  {target_id}: {size / 1_000_000:.2f} MB", file=sys.stderr)
+            print(json.dumps(metrics, indent=2, allow_nan=False))
+            return 0
         scene = prepare_volume_scene(scene_cfg, on_progress=progress)
         if args.command == "stereo":
             cfg = StereoExportConfig(
@@ -148,13 +181,7 @@ def main(argv: list[str] | None = None) -> int:
                 path = export_stereo_sbs(scene, cfg, path, cross_eye=args.format == "cross_eye")
             print(path)
             return 0
-        orbit = args.orbit_deg
-        if orbit is None and args.camera == "turntable":
-            orbit = 360.0
-        cam_cfg = CameraExportConfig(
-            args.camera, args.dolly, orbit, args.focus, args.duration, args.fps, args.width, args.out_dir,
-            focus_b_xy=args.focus_b, aspect_preset=args.aspect, also_export_1080p=getattr(args, "also_1080p", False),
-        )
+        cam_cfg = _camera_config(args)
         if args.command == "export-web":
             config = WebExportConfig(args.max_texture_edge, args.webp_quality, args.auto_tour)
             metrics = export_web_bundle(scene, cam_cfg, args.out_dir / f"{scene.sample_name}_web",
