@@ -838,7 +838,7 @@ async function start() {
         if (!target || target === active.target || warp) return;
         const focused = destinationBar.contains(document.activeElement);
         const from = camera;
-        const away = {...home(scene.home_z*8), fov:sprintFov};
+        const away = {...home(Math.max(0.28,scene.home_z*0.22)), fov:sprintFov};
         const flight = {from,away,focused,time:0,distance:0,intensity:0,visibility:0,sceneAlpha:1,fov:from.fov};
         warp = flight;
         clearInput();
@@ -888,13 +888,14 @@ async function start() {
         }
         if (flight.phase === "charge") {
             const t = clamp(flight.time/chargeSeconds,0,1);
-            flight.pose = poseBetween(flight.from,flight.away,t**1.6);
-            const tight = Math.min(39,flight.from.fov-3);
-            flight.pose.fov = mix(flight.from.fov,tight,smooth(0,0.32,t))
-                + (sprintFov-tight)*smooth(0.32,1,t);
-            flight.sceneAlpha = 1-smooth(0.34,1,t);
-            flight.feather = smooth(0,0.82,t);
-            flight.intensity = flight.visibility = 0.35*smooth(0.08,1,t);
+            flight.pose = poseBetween(flight.from,flight.away,t**2.2);
+            flight.pose.fov = mix(flight.from.fov,sprintFov,smooth(0.12,1,t));
+            const shake = Math.sin(Math.PI*t)*t*0.011;
+            flight.pose.yaw += shake*(Math.sin(t*95) + 0.5*Math.cos(t*157));
+            flight.pose.pitch += shake*(Math.cos(t*113) + 0.5*Math.sin(t*179));
+            flight.sceneAlpha = 1-smooth(0.42,1,t);
+            flight.feather = smooth(0.18,0.92,t);
+            flight.intensity = flight.visibility = 0.45*smooth(0.10,1,t);
         } else if (flight.phase === "sprint") {
             if (flight.assets) {
                 // Decoding and GPU uploads begin after the charge has finished.
