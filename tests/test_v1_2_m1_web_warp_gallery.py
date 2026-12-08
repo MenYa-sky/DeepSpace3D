@@ -168,8 +168,10 @@ for (const type of Object.keys(live)) {
     };
 }
 let release, reject = true, aborted = false;
+const requestPhases = [], uploadPhases = [];
 window.fetch = async (url, options) => {
     const path = String(url);
+    if (path.includes('/c/') && !reject) requestPhases.push(document.body.dataset.warp);
     if (path.endsWith('/a/geometry.webp')) await new Promise(done => {release=done;});
     if (path.endsWith('/c/geometry.webp') && reject) {
         await new Promise((_, fail) => options.signal.addEventListener('abort', () => {
@@ -181,9 +183,16 @@ window.fetch = async (url, options) => {
     return realFetch(url, options);
 };
 let pixels, needles = 0, geometry = null;
+let hitch = 0, clockOffset = 0, chargeAfterHitch, visibleSprint = false;
+const raf = requestAnimationFrame.bind(window);
+window.requestAnimationFrame = callback => raf(now => {
+    if (hitch && --hitch === 0) clockOffset += 2500;
+    callback(now + clockOffset);
+});
 const drawInstanced = proto.drawArraysInstanced, draw = proto.drawArrays, upload = proto.texImage2D;
 proto.texImage2D = function(...args) {
     upload.apply(this,args);
+    if (args.length === 6 && phase()) uploadPhases.push(phase());
     if (!geometry && args.length === 6 && this.getParameter(this.ACTIVE_TEXTURE) === this.TEXTURE0) {
         const tex = this.getParameter(this.TEXTURE_BINDING_2D);
         const previous = this.getParameter(this.FRAMEBUFFER_BINDING);
@@ -205,13 +214,17 @@ proto.drawArrays = function(...args) {
     draw.apply(this,args);
     const code = this.getError();
     if (code) errors.push('WebGL '+code);
-    if (!pixels && needles >= 5) {
+    const program = this.getParameter(this.CURRENT_PROGRAM);
+    const flight = this.getUniform(program,this.getUniformLocation(program,'flight'));
+    if (clockOffset && !chargeAfterHitch) chargeAfterHitch = {phase:phase(),alpha:flight[0]};
+    if (phase() === 'sprint' && current()?.startsWith('丙') && flight[0] > 0.5) visibleSprint = true;
+    if (!pixels && needles >= 5 && phase() === 'sprint' && flight[2] === 1) {
         const data = new Uint8Array(360*240*4);
         this.readPixels(0,0,360,240,this.RGBA,this.UNSIGNED_BYTE,data);
         let dark = 0, blue = 0;
         for (let i=0; i<data.length; i+=4) {
-            dark += data[i+2] < 8;
-            blue += data[i+2] > 42 && data[i+2] > data[i]+8;
+            dark += data[i+2] < 32;
+            blue += data[i+2] > 64 && data[i+2] > data[i]+8;
         }
         pixels = {dark,blue};
     }
@@ -227,10 +240,51 @@ async function until(condition) {
         await delay(20);
     }
 }
+function projectedRadii() {
+    // Read the actual production vertex shader's head and tail positions before the wrap.
+    const gl = document.createElement('canvas').getContext('webgl2');
+    const vs = gl.createShader(gl.VERTEX_SHADER), fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(vs,header+warpVS);
+    gl.shaderSource(fs,header+'out vec4 color; void main() { color = vec4(0); }');
+    for (const shader of [vs,fs]) {
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader,gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
+    }
+    const program = gl.createProgram();
+    gl.attachShader(program,vs);
+    gl.attachShader(program,fs);
+    gl.transformFeedbackVaryings(program,['gl_Position'],gl.INTERLEAVED_ATTRIBS);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+    gl.useProgram(program);
+    gl.vertexAttrib3f(0,1.5,0,5);
+    gl.vertexAttrib1f(1,0.5);
+    for (const [key,value] of Object.entries({warpIntensity:1,corridorLength:25})) {
+        gl.uniform1f(gl.getUniformLocation(program,key),value);
+    }
+    gl.uniform2f(gl.getUniformLocation(program,'viewport'),720,720);
+    gl.uniform2f(gl.getUniformLocation(program,'flightLens'),1,1);
+    const buffer = gl.createBuffer(), data = new Float32Array(8);
+    gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER,buffer);
+    gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER,data.byteLength,gl.DYNAMIC_READ);
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER,0,buffer);
+    gl.enable(gl.RASTERIZER_DISCARD);
+    const radii = [0,4,8].map(distance => {
+        gl.uniform1f(gl.getUniformLocation(program,'warpDistance'),distance);
+        gl.beginTransformFeedback(gl.POINTS);
+        draw.call(gl,gl.POINTS,0,2);
+        gl.endTransformFeedback();
+        gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER,0,data);
+        return [Math.hypot(data[0],data[1]),Math.hypot(data[4],data[5])];
+    });
+    if (gl.getError()) throw Error('Warp vertex transform feedback failed');
+    return radii;
+}
 addEventListener('DOMContentLoaded', async () => {
     try {
         await until(() => current()?.startsWith('乙') && geometry !== null);
         const baseline = snapshot();
+        hitch = 2;
         get('destinations').firstElementChild.click();
         await until(() => phase() === 'sprint' && release);
         postMessage({type:'warpTo',target:'c'},'*');
@@ -248,7 +302,8 @@ addEventListener('DOMContentLoaded', async () => {
         reject = false;
         postMessage({type:'warpTo',target:'c'},'*');
         await until(() => !phase() && current()?.startsWith('丙'));
-        await send({extended,swapped,recovered,ignoresInvalid,stable:snapshot()===baseline,pixels,errors,geometry});
+        await send({extended,swapped,recovered,ignoresInvalid,stable:snapshot()===baseline,pixels,errors,geometry,
+                    chargeAfterHitch,visibleSprint,requestPhases,uploadPhases,radii:projectedRadii()});
     } catch (error) { await send({error:error.message,errors}); }
 });
 </script>
@@ -305,5 +360,14 @@ def test_chromium_warp_query_click_message_upload_and_recovery(targets, tmp_path
     assert "error" not in result and not result["errors"], result
     assert result["extended"] and result["swapped"] and result["stable"], result
     assert result["recovered"] and result["ignoresInvalid"], result
-    assert result["pixels"]["dark"] > 360*240*.50 and result["pixels"]["blue"] > 25, result
+    # At full intensity, preserve dim gaps between the brighter blue beams and their glow.
+    assert result["pixels"]["dark"] > 360*240*.35 and result["pixels"]["blue"] > 25, result
     assert result["geometry"] == geometry_sum
+    assert result["chargeAfterHitch"]["phase"] == "charge" and result["chargeAfterHitch"]["alpha"] > 0.5
+    assert result["visibleSprint"], result
+    assert set(result["requestPhases"]) == {"charge"}, result
+    assert set(result["uploadPhases"]) == {"sprint"}, result
+    tails, heads = zip(*result["radii"])
+    assert all(tail < head for tail, head in zip(tails, heads))
+    assert 0 < heads[0] < heads[1] < heads[2] < 1
+    assert 0 < tails[0] < tails[1] < tails[2] < 1

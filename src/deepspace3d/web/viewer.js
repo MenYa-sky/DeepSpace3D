@@ -173,12 +173,24 @@ uniform sampler2D cloudImage, starImage, warpImage;
 uniform float opticalScale;
 uniform float closeup_sharpen, zoom_factor;
 uniform vec4 grade;
-uniform vec2 flight;
+uniform vec4 flight;
 in vec2 ndc;
 out vec4 color;
 vec3 shoulder(vec3 light) {
     vec3 excess = max(light - 0.76, 0.0);
     return min(light, 0.76) + 0.24 * (1.0 - exp(-excess / 0.24));
+}
+vec3 compositeWarp(vec3 scene, ivec2 pixel) {
+    vec2 p = ndc * vec2(lens.y / lens.x,1);
+    float r = length(p);
+    vec2 direction = p / max(r,0.001);
+    float filaments = pow(0.5+0.5*sin(dot(direction,vec2(153,79))),7.0)
+                    * (0.52+0.48*sin(dot(direction,vec2(-64,111))+5.0*r));
+    float halo = exp(-2.4*r*r);
+    float mist = smoothstep(0.10,0.55,r)*exp(-0.9*r*r)*(0.12+0.23*filaments);
+    vec3 air = (vec3(8,20,40)*(.48*halo) + vec3(22,56,104)*mist) / 255.0;
+    vec3 combined = scene + texelFetch(warpImage,pixel,0).rgb + flight.z*flight.y*air;
+    return mix(combined,shoulder(combined),flight.y);
 }
 float neighbor_luma(ivec2 pixel, float center) {
     ivec2 last = textureSize(cloudImage,0) - ivec2(1);
@@ -189,7 +201,7 @@ float neighbor_luma(ivec2 pixel, float center) {
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     if (flight.x == 0.0) {
-        color = vec4(shoulder(texelFetch(warpImage,pixel,0).rgb),1);
+        color = vec4(compositeWarp(vec3(0),pixel),1);
         return;
     }
     vec4 sum = texelFetch(cloudImage,pixel,0);
@@ -216,16 +228,17 @@ void main() {
     rgb = (rgb*grade.x-0.5)*grade.y+0.5;
     rgb = clamp(mix(vec3(dot(rgb,vec3(0.299,0.587,0.114))),rgb,grade.z),0.0,1.0);
     rgb += grade.w*vec3(0.42,0.08,-0.46)*rgb*(1.0-rgb);
-    if (flight.x < 1.0) {
+    if (flight.w > 0.0) {
         vec3 ray = axes * vec3(ndc/lens,1);
         vec2 uv = photoUV(eye + ray*(-eye.z/min(-1e-6,ray.z)));
-        float edge = smoothstep(0.0,0.17,0.5-max(abs(uv.x-0.5),abs(uv.y-0.5)));
-        rgb *= flight.x * mix(edge,1.0,flight.x);
+        vec2 offset = abs(uv-0.5);
+        float frame = 1.0-smoothstep(0.40,0.51,max(offset.x,offset.y));
+        float r = length(offset*vec2(aspect,1)/min(aspect,1.0));
+        float feather = 1.0-smoothstep(0.29,0.51,r);
+        rgb *= mix(1.0,frame,smoothstep(0.0,0.18,flight.w)) * mix(1.0,feather,flight.w);
     }
-    if (flight.y > 0.0) {
-        vec3 combined = rgb + texelFetch(warpImage,pixel,0).rgb;
-        rgb = mix(combined,shoulder(combined),flight.y);
-    }
+    rgb *= flight.x;
+    if (flight.y > 0.0) rgb = compositeWarp(rgb,pixel);
     color = vec4(rgb,1);
 }
 `;
@@ -240,8 +253,8 @@ out vec2 needle;
 flat out float radius, doppler, brightness, stretched;
 flat out vec3 starColor;
 void main() {
-    float z = mod(corridorStar.z - warpDistance, corridorLength) - corridorLength;
-    float streakLen = 14.0 * pow(warpIntensity, 1.85) * (0.68 + 0.32 * size);
+    float z = mod(corridorStar.z + warpDistance, corridorLength) - corridorLength;
+    float streakLen = mix(28.0,36.0,size) * pow(warpIntensity,1.5);
     vec2 head = corridorStar.xy * flightLens / max(-z,0.06);
     vec2 tail = corridorStar.xy * flightLens / (max(-z,0.06) + streakLen);
     vec2 velocity = (head-tail) * viewport * 0.5;
@@ -251,7 +264,8 @@ void main() {
     float along = float(gl_VertexID & 1);
     float across = 2.0 * float(gl_VertexID >> 1) - 1.0;
     radius = length(tail * vec2(viewport.x / viewport.y,1));
-    float width = mix(0.79,1.46,size) + 0.25*smoothstep(0.7,1.7,radius)*warpIntensity;
+    float beamWidth = mix(1.55,3.9,size)*clamp(viewport.y/720.0,0.62,1.6);
+    float width = mix(mix(0.95,1.8,size),beamWidth,warpIntensity);
     vec2 pixelOffset = width * (across*normal + (2.0*along-1.0)*tangent);
     gl_Position = vec4(mix(tail,head,along) + 2.0*pixelOffset/viewport,0,1);
     needle = vec2(along,across);
@@ -267,23 +281,31 @@ void main() {
 `;
 const warpFS = `
 uniform float warpIntensity, warpVisibility;
+uniform vec2 viewport;
 in vec2 needle;
 flat in float radius, doppler, brightness, stretched;
 flat in vec3 starColor;
 out vec4 color;
 void main() {
-    float u = needle.x, v = needle.y;
+    float u = needle.x, v = 1.65*needle.y;
     float offset = 2.0*u-1.0;
     float point = exp(-6.0*offset*offset);
-    float streak = pow(u,1.65) * (1.0-smoothstep(0.94,1.0,u));
-    float core = exp(-6.0*v*v) * mix(point,streak,stretched);
-    vec3 ice = vec3(0.62,0.84,1.0);
-    vec3 spectral = mix(starColor,ice,0.72 * warpIntensity * (0.58 + 0.42*doppler));
-    float prism = smoothstep(0.30,0.85,radius) * warpIntensity * stretched;
-    spectral = mix(spectral,vec3(1.0,0.43,0.19),0.30*prism*(1.0-smoothstep(0.12,0.48,u)));
-    spectral = mix(spectral,vec3(0.52,0.83,1.0),0.52*prism*smoothstep(0.58,0.91,u));
-    float vignette = 1.0-0.26*smoothstep(0.8,1.85,radius)*warpIntensity;
-    color = vec4(spectral * core * brightness * vignette * warpVisibility,0);
+    float streak = smoothstep(0.0,0.22,u) * mix(0.42,1.0,sqrt(u)) * (1.0-smoothstep(0.97,1.0,u));
+    float core = exp(-7.0*v*v);
+    float aura = 0.38*exp(-1.6*v*v);
+    vec3 ice = mix(vec3(0.56,0.76,1.0),vec3(0.93,0.97,1.0),max(doppler,smoothstep(0.55,0.96,u)));
+    vec3 coreColor = mix(starColor,ice,warpIntensity);
+    vec3 auraColor = vec3(0.12,0.42,1.0);
+    float r = length((2.0*gl_FragCoord.xy-viewport)/viewport.y);
+    float prism = smoothstep(0.40,0.55,1.0-starColor.b) * smoothstep(0.32,0.95,r)
+                * (1.0-smoothstep(0.65,0.98,u)) * warpIntensity * stretched;
+    coreColor = mix(coreColor,vec3(1.0,0.57,0.24),0.88*prism);
+    auraColor = mix(auraColor,vec3(0.78,0.28,0.06),prism);
+    float opening = smoothstep(0.11,0.36,r)*mix(0.29,1.0,smoothstep(0.18,0.88,r));
+    opening = mix(1.0,opening,warpIntensity);
+    float vignette = 1.0-0.20*smoothstep(0.8,1.85,radius)*warpIntensity;
+    color = vec4((coreColor*core + auraColor*aura*warpIntensity) * mix(point,streak,stretched)
+                 * brightness * vignette * opening * warpVisibility,0);
 }
 `;
 
@@ -395,16 +417,30 @@ function texture(gl, unit, filter) {
 }
 
 const sceneSamplers = ["geometryMap","underlay","foreground","alphaMap","dustMap","atlas"];
-async function loadTarget(gl, target) {
+async function fetchTarget(target) {
     const base = new URL(target ? target.path.replace(/\/$/,"")+"/" : "./",document.baseURI);
-    const manifest = await fetch(new URL("manifest.json",base));
+    const controller = new AbortController();
+    const get = file => resource(new URL(file,base),controller.signal);
+    const manifest = await fetch(new URL("manifest.json",base),{signal:controller.signal});
     const legacy = !target && manifest.status===404;
     if (!legacy && !manifest.ok) throw Error("读取失败：manifest.json");
-    const scene = await (legacy ? await resource(new URL("scene.json",base)) : manifest).json();
+    const scene = await (legacy ? await get("scene.json") : manifest).json();
     const names = [legacy?"geometry.png":"geometry.webp", "underlay.webp", "foreground.webp",
                    legacy?"foreground_alpha.png":"alpha.webp", legacy?"dust.png":"dust.webp", "sprites.webp"];
+    try {
+        const [starBytes,...blobs] = await Promise.all([
+            get("stars.bin").then(response => response.arrayBuffer()),
+            ...names.map(file => get(file).then(response => response.blob()))
+        ]);
+        return {scene,target,starBytes,names,blobs};
+    } catch (error) {
+        controller.abort();
+        throw error;
+    }
+}
+
+async function loadTarget(gl, {scene,target,starBytes,names,blobs}) {
     const textures = [], meshes = {}, geometry = [];
-    const controller = new AbortController();
     function destroy() {
         for (const tex of textures) gl.deleteTexture(tex);
         for (const {vao,buffers} of [...geometry,...Object.values(meshes)]) {
@@ -413,8 +449,7 @@ async function loadTarget(gl, target) {
         }
     }
     const maxEdge = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-    async function upload(file,unit) {
-        const blob = await (await resource(new URL(file,base),controller.signal)).blob();
+    async function upload(blob,unit) {
         // The geometry texture's fourth channel is data. Keep RGB even when A is zero.
         const options = {premultiplyAlpha:"none",colorSpaceConversion:"none"};
         let bitmap = await createImageBitmap(blob,options);
@@ -429,23 +464,16 @@ async function loadTarget(gl, target) {
             if (gl.isContextLost()) throw Error("图形上下文已中断");
             textures[unit] = texture(gl,unit,gl.LINEAR);
             gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,bitmap);
-            if (gl.getError() !== gl.NO_ERROR) throw Error("无法上传纹理："+file);
+            if (gl.getError() !== gl.NO_ERROR) throw Error("无法上传纹理："+names[unit]);
         } finally { bitmap.close(); }
     }
     try {
         // Wait for every upload to settle before reclaiming partial GPU assets.
-        let failure;
-        const [starBytes] = await Promise.allSettled([
-            resource(new URL("stars.bin",base),controller.signal).then(response => response.arrayBuffer()),
-            ...names.map(upload)
-        ].map(task => task.catch(error => {
-            failure ??= error;
-            controller.abort();
-            throw error;
-        })));
-        if (failure) throw failure;
-        geometry.push(starGeometry(gl,starBytes.value,scene.stars_layout.points,false));
-        geometry.push(starGeometry(gl,starBytes.value,scene.stars_layout.sprites,true));
+        const results = await Promise.allSettled(blobs.map(upload));
+        const failure = results.find(result => result.status === "rejected");
+        if (failure) throw failure.reason;
+        geometry.push(starGeometry(gl,starBytes,scene.stars_layout.points,false));
+        geometry.push(starGeometry(gl,starBytes,scene.stars_layout.sprites,true));
         meshes.desktop = grid(gl,scene.aspect,200,scene.overscan);
         meshes.mobile = grid(gl,scene.aspect,108,scene.overscan);
         gl.bindBuffer(gl.ARRAY_BUFFER,null);
@@ -620,7 +648,7 @@ function renderer(gl, galleryMode) {
         gl.bindFramebuffer(gl.FRAMEBUFFER,null);
         gl.bindVertexArray(null);
         use(resolve);
-        gl.uniform2f(resolve.u.flight,sceneAlpha,flight?.visibility ?? 0);
+        gl.uniform4f(resolve.u.flight,sceneAlpha,flight?.visibility ?? 0,flight?.intensity ?? 0,flight?.feather ?? 0);
         gl.drawArrays(gl.TRIANGLES,0,3);
     }
     return {resize,draw};
@@ -698,7 +726,8 @@ async function discoverGallery() {
     return gallery;
 }
 
-const chargeSeconds = 0.50, sprintSeconds = 1.65, brakeSeconds = 0.85, sprintFov = 78;
+const chargeSeconds = 0.85, sprintSeconds = 1.65, brakeSeconds = 0.95, sprintFov = 78;
+const revealAt = 0.45, revealSeconds = sprintSeconds - revealAt, revealAlpha = 0.85;
 function smooth(start,end,value) {
     const t = clamp((value-start)/(end-start),0,1);
     return t*t*(3-2*t);
@@ -719,7 +748,8 @@ async function start() {
     const gallery = await discoverGallery();
     const targets = new Map(gallery?.targets.map(target => [target.id,target]));
     const requested = new URLSearchParams(location.search).get("target");
-    let active = await loadTarget(gl,targets.get(requested) ?? targets.get(gallery?.default) ?? gallery?.targets[0]);
+    const initial = targets.get(requested) ?? targets.get(gallery?.default) ?? gallery?.targets[0];
+    let active = await loadTarget(gl,await fetchTarget(initial));
     let scene = active.scene;
     const gpu = renderer(gl,Boolean(gallery));
     const home = (z=scene.home_z) => ({eye:[0,0,z],yaw:0,pitch:0,roll:0,fov:scene.fov_y_deg,frameAspect:scene.aspect});
@@ -817,13 +847,8 @@ async function start() {
         destinationBar.setAttribute("aria-busy","true");
         for (const button of buttons.values()) button.setAttribute("aria-disabled","true");
         warpPhase(flight,"charge");
-        loadTarget(gl,target).then(state => {
-            flight.ready = state;
-            wake();
-        }).catch(error => {
-            flight.error = error;
-            wake();
-        });
+        fetchTarget(target).then(assets => { flight.assets = assets; })
+                           .catch(error => { flight.error = error; });
         wake();
     }
     function arrive(flight) {
@@ -835,27 +860,30 @@ async function start() {
         auto = preferTour && scene.tour_poses.length > 0;
         const first = auto ? fit(tourAt(scene,0)) : null;
         flight.end = first && (!$("safe").checked || insideBounds(scene,first)) ? first : fit(home());
-        flight.reveal = {...home(scene.home_z*7),fov:sprintFov,frameAspect:flight.end.frameAspect};
+        flight.reveal = {...home(scene.home_z*11.5),fov:62};
+        flight.approach = {...flight.reveal,eye:[0,0,scene.home_z*5.2]};
+        flight.revealStart = flight.time;
         updateHUD();
         updateMode();
     }
     function warpFrame(dt) {
+        dt = Math.min(dt,0.05);
         const flight = warp;
         flight.time += dt;
         if (flight.error && flight.phase !== "recover") {
-            flight.reveal = flight.pose ?? flight.from;
+            flight.approach = flight.pose ?? flight.from;
             flight.end = flight.from;
             flight.resumeAlpha = flight.sceneAlpha;
             flight.resumeIntensity = flight.intensity;
             flight.resumeVisibility = flight.visibility;
+            flight.resumeFeather = flight.feather ?? 0;
             warpPhase(flight,"recover");
             $("notice").textContent = "目标暂未载入 · 请重试";
             $("notice").hidden = false;
             noticeTimer = setTimeout(() => { $("notice").hidden = true; },5200);
         }
         if (flight.phase === "charge" && flight.time >= chargeSeconds) warpPhase(flight,"sprint");
-        if (flight.phase === "sprint" && flight.time >= sprintSeconds && flight.ready) {
-            arrive(flight);
+        if (flight.phase === "sprint" && flight.reveal && flight.time >= flight.revealStart + revealSeconds) {
             warpPhase(flight,"brake");
         }
         if (flight.phase === "charge") {
@@ -865,19 +893,31 @@ async function start() {
             flight.pose.fov = mix(flight.from.fov,tight,smooth(0,0.32,t))
                 + (sprintFov-tight)*smooth(0.32,1,t);
             flight.sceneAlpha = 1-smooth(0.34,1,t);
+            flight.feather = smooth(0,0.82,t);
             flight.intensity = flight.visibility = 0.35*smooth(0.08,1,t);
         } else if (flight.phase === "sprint") {
-            flight.pose = flight.away;
-            flight.sceneAlpha = 0;
-            flight.intensity = flight.visibility = mix(0.35,1,smooth(0,0.18,flight.time));
+            if (flight.assets) {
+                // Decoding and GPU uploads begin after the charge has finished.
+                const assets = flight.assets;
+                flight.assets = null;
+                loadTarget(gl,assets).then(state => { flight.ready = state; })
+                                     .catch(error => { flight.error = error; });
+            }
+            if (flight.ready && !flight.reveal && flight.time >= revealAt) arrive(flight);
+            const arrival = flight.reveal ? smooth(0,revealSeconds,flight.time-flight.revealStart) : 0;
+            flight.pose = flight.reveal ? poseBetween(flight.reveal,flight.approach,arrival) : flight.away;
+            flight.sceneAlpha = revealAlpha*arrival;
+            flight.feather = 1;
+            flight.intensity = flight.visibility = mix(0.35,1,smooth(0,0.27,flight.time));
         } else {
             const t = clamp(flight.time/brakeSeconds,0,1);
             const recovering = flight.phase === "recover";
-            flight.pose = poseBetween(flight.reveal,flight.end,smooth(0,1,t));
-            flight.pose.fov = mix(flight.reveal.fov,flight.end.fov,smooth(0,0.74,t));
-            flight.sceneAlpha = mix(recovering?flight.resumeAlpha:0,1,smooth(0.04,0.89,t));
-            flight.intensity = (recovering?flight.resumeIntensity:1)*(1-smooth(0,0.22,t));
-            flight.visibility = (recovering?flight.resumeVisibility:1)*(1-smooth(0.09,0.72,t));
+            flight.pose = poseBetween(flight.approach,flight.end,smooth(0,1,t));
+            flight.pose.fov = mix(flight.approach.fov,flight.end.fov,smooth(0,0.74,t));
+            flight.sceneAlpha = mix(recovering?flight.resumeAlpha:revealAlpha,1,smooth(0.04,0.89,t));
+            flight.feather = (recovering?flight.resumeFeather:1)*(1-smooth(0,0.86,t));
+            flight.intensity = (recovering?flight.resumeIntensity:1)*(1-smooth(0,0.74,t));
+            flight.visibility = (recovering?flight.resumeVisibility:1)*(1-smooth(0.09,0.80,t));
             if (t===1) {
                 camera = fit(flight.end);
                 finishWarp();
@@ -887,7 +927,10 @@ async function start() {
                 return null;
             }
         }
-        flight.fov = flight.pose.fov;
+        if (flight.phase === "sprint") flight.fov = sprintFov;
+        else if (flight.phase === "brake") {
+            flight.fov = mix(sprintFov,flight.end.fov,smooth(0,0.74*brakeSeconds,flight.time));
+        } else flight.fov = flight.pose.fov;
         flight.distance = (flight.distance + dt*(0.65+33*flight.intensity**1.5)) % corridorLength;
         return flight;
     }
