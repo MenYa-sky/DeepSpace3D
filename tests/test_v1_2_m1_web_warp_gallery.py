@@ -182,11 +182,11 @@ window.fetch = async (url, options) => {
     if (path.endsWith('/c/dust.webp') && reject) throw Error('network offline');
     return realFetch(url, options);
 };
-let pixels, needles = 0, geometry = null;
+let pixels, starFrames = 0, geometry = null;
 let hitch = 0, clockOffset = 0, chargeAfterHitch, visibleSprint = false;
-const optics = {idleFrames:0, idleExact:true};
-const tints = {synced:true, charge:{}, brake:{}, reveal:{}};
-let beamTint;
+const optics = {idleFrames:0, idleExact:true, sharp:true};
+const motion = {charge:[],sprint:[],brake:[]};
+let corridor, firstFlight = true, idlePixels;
 const raf = requestAnimationFrame.bind(window);
 window.requestAnimationFrame = callback => raf(now => {
     if (hitch && --hitch === 0) clockOffset += 2500;
@@ -211,25 +211,24 @@ proto.texImage2D = function(...args) {
 };
 proto.drawArraysInstanced = function(...args) {
     drawInstanced.apply(this,args);
-    if (args[3] === 2400 && phase()) {
-        if (phase() === 'sprint') needles++;
-        beamTint = readTint(this,this.getParameter(this.CURRENT_PROGRAM));
+    if (phase() && args[3] === 780) {
+        if (phase() === 'sprint') starFrames++;
+        const program = this.getParameter(this.CURRENT_PROGRAM);
+        const read = key => this.getUniform(program,this.getUniformLocation(program,key));
+        corridor = [read('warpIntensity'),read('warpDistance'),2*Math.atan(1/read('flightLens')[1])*180/Math.PI];
     }
 };
-function readTint(gl, program) {
-    return Array.from(gl.getUniform(program,gl.getUniformLocation(program,'warpTint')));
+function readPixels(gl, left=0, top=0, width=360, height=240) {
+    const data = new Uint8Array(width*height*4);
+    gl.readPixels(left,top,width,height,gl.RGBA,gl.UNSIGNED_BYTE,data);
+    return data;
 }
-function changedPixels(gl, args, optical, current, withoutEffect) {
-    const read = () => {
-        const data = new Uint8Array(120*80*4);
-        gl.readPixels(120,80,120,80,gl.RGBA,gl.UNSIGNED_BYTE,data);
-        return data;
-    };
-    const lit = read();
-    gl.uniform4fv(optical,withoutEffect);
+function cutChanges(gl, args, uniform, flight) {
+    const lit = readPixels(gl,120,80,120,80);
+    gl.uniform4f(uniform,flight[0],flight[1],0,flight[3]);
     draw.apply(gl,args);
-    const reference = read();
-    gl.uniform4fv(optical,current);
+    const reference = readPixels(gl,120,80,120,80);
+    gl.uniform4fv(uniform,flight);
     draw.apply(gl,args);
     let changed = 0;
     for (let i=0; i<lit.length; i+=4) {
@@ -243,61 +242,48 @@ proto.drawArrays = function(...args) {
     const code = this.getError();
     if (code) errors.push('WebGL '+code);
     const program = this.getParameter(this.CURRENT_PROGRAM);
-    const flight = this.getUniform(program,this.getUniformLocation(program,'flight'));
-    const optical = this.getUniformLocation(program,'warpOptical');
-    const [blur, dispersion, flash, skyCut] = this.getUniform(program,optical);
-    if (phase()) {
-        const tint = readTint(this,program), target = current()[0];
-        if (beamTint) tints.synced &&= tint.every((value,i) => value === beamTint[i]);
-        if (phase() === 'charge') tints.charge[target] = tint;
-        if (phase() === 'brake') tints.brake[target] ??= tint;
-        if (phase() === 'sprint' && flight[0] === 0 && flash === 0) tints.cruise ??= tint;
-        if (phase() === 'sprint' && flight[0] > 0.50) tints.reveal[target] = tint;
-    }
-    beamTint = null;
-    if (!phase()) {
+    const uniform = this.getUniformLocation(program,'flight');
+    const flight = this.getUniform(program,uniform);
+    const [alpha,visibility,lumaCut,feather] = flight;
+    const stage = phase();
+    if (!stage) {
         optics.idleFrames++;
-        optics.idleExact &&= blur === 0 && dispersion === 0 && flash === 0 && skyCut === 0;
-    } else if (phase() === 'charge' && blur > 0.5 && flash > 0.12 && flight[0] > 0) {
-        optics.charge = [blur,dispersion,flash,skyCut];
-        optics.chargeChanges ??= changedPixels(this,args,optical,optics.charge,[0,0,flash,skyCut]);
-    } else if (phase() === 'sprint') {
-        if (!optics.ignition && flash > 0.4 && flight[0] === 0) {
-            const readCenter = () => {
-                const pixel = new Uint8Array(4);
-                this.readPixels(180,120,1,1,this.RGBA,this.UNSIGNED_BYTE,pixel);
-                return Array.from(pixel);
-            };
-            const lit = readCenter();
-            this.uniform4f(optical,blur,dispersion,0,skyCut);
-            draw.apply(this,args);
-            const unlit = readCenter();
-            this.uniform4f(optical,blur,dispersion,flash,skyCut);
-            draw.apply(this,args);
-            optics.ignition = {optical:[blur,dispersion,flash,skyCut],lit,unlit};
+        optics.idleExact &&= alpha === 1 && visibility === 0 && lumaCut === 0 && feather === 0;
+        if (motion.brake.length) firstFlight = false;
+        if (current()?.startsWith('甲')) {
+            const data = readPixels(this);
+            if (idlePixels) optics.idleExact &&= data.every((value,i) => value === idlePixels[i]);
+            idlePixels = data;
         }
-        if (flight[0] === 0 && flash === 0 && !blur && !dispersion && !skyCut) optics.cruise = true;
-        if (flight[0] > 0.5) optics.reveal = [blur,dispersion,flash,skyCut];
-    } else if (phase() === 'brake') {
-        if (blur > 0.5 && flash > 0.12) {
-            optics.arrival = [blur,dispersion,flash,skyCut];
-            optics.arrivalChanges ??= changedPixels(this,args,optical,optics.arrival,[0,0,flash,skyCut]);
-            optics.cutChanges ??= changedPixels(this,args,optical,optics.arrival,[blur,dispersion,flash,0]);
+    } else {
+        optics.sharp &&= this.getUniformLocation(program,'warpOptical') === null;
+        if (stage === 'charge' && lumaCut > 0.65 && alpha > 0.5) {
+            optics.chargeChanges ??= cutChanges(this,args,uniform,flight);
+        } else if (stage === 'sprint' && alpha > 0.5) {
+            optics.reveal = [lumaCut,feather];
+        } else if (stage === 'brake') {
+            if (lumaCut > 0.95) optics.arrivalChanges ??= cutChanges(this,args,uniform,flight);
+            if (lumaCut < 0.04 && feather < 0.10) optics.settled = true;
         }
-        if (blur === 0 && dispersion === 0 && flash === 0 && skyCut > 0) optics.focusing = true;
-        if (blur === 0 && dispersion === 0 && flash === 0 && skyCut === 0) optics.settled = true;
+        if (firstFlight && corridor) {
+            const read = key => this.getUniform(program,this.getUniformLocation(program,key));
+            const eye = read('eye'), scale = read('lens')[1]/eye[2];
+            motion[stage].push([...corridor,scale,eye[2],alpha]);
+        }
     }
-    if (clockOffset && !chargeAfterHitch) chargeAfterHitch = {phase:phase(),alpha:flight[0]};
-    if (phase() === 'sprint' && current()?.startsWith('丙') && flight[0] > 0.5) visibleSprint = true;
-    if (!pixels && needles >= 5 && phase() === 'sprint' && flight[2] === 1) {
-        const data = new Uint8Array(360*240*4);
-        this.readPixels(0,0,360,240,this.RGBA,this.UNSIGNED_BYTE,data);
-        let dark = 0, blue = 0;
+    corridor = null;
+    if (clockOffset && !chargeAfterHitch) chargeAfterHitch = {phase:stage,alpha};
+    if (stage === 'sprint' && current()?.startsWith('丙') && alpha > 0.5) visibleSprint = true;
+    if (!pixels && starFrames >= 5 && stage === 'sprint' && alpha === 0) {
+        const data = readPixels(this);
+        let black = 0, warm = 0, cool = 0;
         for (let i=0; i<data.length; i+=4) {
-            dark += data[i+2] < 32;
-            blue += data[i+2] > 64 && data[i+2] > data[i]+8;
+            const r = data[i], g = data[i+1], b = data[i+2];
+            black += (r | g | b) === 0;
+            warm += r >= 24 && r > b+5 && g >= b;
+            cool += b >= 24 && b > r+5 && g >= r;
         }
-        pixels = {dark,blue};
+        pixels = {black,warm,cool};
     }
 };
 const phase = () => document.body.dataset.warp;
@@ -328,11 +314,8 @@ function projectedRadii() {
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
     gl.useProgram(program);
-    gl.vertexAttrib3f(0,1.5,0,5);
     gl.vertexAttrib1f(1,0.5);
-    for (const [key,value] of Object.entries({warpIntensity:1,corridorLength:25})) {
-        gl.uniform1f(gl.getUniformLocation(program,key),value);
-    }
+    gl.uniform1f(gl.getUniformLocation(program,'corridorLength'),24);
     gl.uniform2f(gl.getUniformLocation(program,'viewport'),720,720);
     gl.uniform2f(gl.getUniformLocation(program,'flightLens'),1,1);
     const buffer = gl.createBuffer(), data = new Float32Array(8);
@@ -340,16 +323,23 @@ function projectedRadii() {
     gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER,data.byteLength,gl.DYNAMIC_READ);
     gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER,0,buffer);
     gl.enable(gl.RASTERIZER_DISCARD);
-    const radii = [0,4,8].map(distance => {
+    function project(x,depth,intensity,distance=0) {
+        gl.vertexAttrib3f(0,x,0,24-depth);
+        gl.uniform1f(gl.getUniformLocation(program,'warpIntensity'),intensity);
         gl.uniform1f(gl.getUniformLocation(program,'warpDistance'),distance);
         gl.beginTransformFeedback(gl.POINTS);
         draw.call(gl,gl.POINTS,0,2);
         gl.endTransformFeedback();
         gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER,0,data);
-        return [Math.hypot(data[0],data[1]),Math.hypot(data[4],data[5])];
-    });
+        return [data[0],data[4]];
+    }
+    const radii = [0,4,8].map(distance => project(1.5,20,1,distance));
+    const addedPixels = (x,depth) => {
+        const [tail,head] = project(x,depth,1), [stillTail,stillHead] = project(x,depth,0);
+        return 360*((head-tail)-(stillHead-stillTail));
+    };
     if (gl.getError()) throw Error('Warp vertex transform feedback failed');
-    return radii;
+    return {radii,nearEdge:addedPixels(4.6,5),midEdge:addedPixels(10,12),nearCenter:addedPixels(1,5)};
 }
 addEventListener('DOMContentLoaded', async () => {
     try {
@@ -374,7 +364,7 @@ addEventListener('DOMContentLoaded', async () => {
         postMessage({type:'warpTo',target:'c'},'*');
         await until(() => !phase() && current()?.startsWith('丙'));
         await send({extended,swapped,recovered,ignoresInvalid,stable:snapshot()===baseline,pixels,errors,geometry,
-                    chargeAfterHitch,visibleSprint,requestPhases,uploadPhases,optics,tints,radii:projectedRadii()});
+                    chargeAfterHitch,visibleSprint,requestPhases,uploadPhases,optics,motion,projection:projectedRadii()});
     } catch (error) { await send({error:error.message,errors}); }
 });
 </script>
@@ -437,42 +427,34 @@ def test_chromium_warp_query_click_message_upload_and_recovery(targets, tmp_path
     assert "error" not in result and not result["errors"], result
     assert result["extended"] and result["swapped"] and result["stable"], result
     assert result["recovered"] and result["ignoresInvalid"], result
-    # At full intensity, preserve dim gaps between the brighter blue beams and their glow.
-    assert result["pixels"]["dark"] > 360*240*.35 and result["pixels"]["blue"] > 25, result
+    pixels = result["pixels"]
+    assert pixels["black"] > 360*240*.90 and min(pixels["warm"], pixels["cool"]) > 10, pixels
     assert result["geometry"] == geometry_sum
     assert result["chargeAfterHitch"]["phase"] == "charge" and result["chargeAfterHitch"]["alpha"] > 0.5
     assert result["visibleSprint"], result
     assert set(result["requestPhases"]) == {"charge"}, result
     assert set(result["uploadPhases"]) == {"sprint"}, result
+
     optics = result["optics"]
-    assert optics["idleFrames"] >= 3 and optics["idleExact"], optics
-    blur, dispersion, flash, sky_cut = optics["charge"]
-    assert blur > .5 and dispersion == pytest.approx(.85 * blur) and .12 < flash <= .441 and sky_cut > .4, optics
-    ignition = optics["ignition"]
-    assert ignition["optical"] == pytest.approx([0, 0, .44, 0]), optics
-    lit, unlit = ignition["lit"], ignition["unlit"]
-    assert unlit[2] + 50 < lit[2] < 250 and lit[0] < lit[1] < lit[2], optics
-    assert optics["cruise"], optics
-    blur, dispersion, flash, sky_cut = optics["reveal"]
-    assert blur > .5 and dispersion == pytest.approx(.65 / .72 * blur) and flash == 0 and sky_cut == 1, optics
-    blur, dispersion, flash, sky_cut = optics["arrival"]
-    assert blur > .5 and dispersion == pytest.approx(.75 * blur) and .12 < flash <= .16 and sky_cut >= .95, optics
-    assert optics["chargeChanges"] > 10 and optics["arrivalChanges"] > 10 and optics["cutChanges"] > 10, optics
-    assert optics["focusing"] and optics["settled"], optics
-    tints = result["tints"]
-    source, accent = tints["charge"]["乙"], tints["charge"]["甲"]
-    rose = tints["brake"]["丙"]
-    assert tints["synced"]
-    for rgb_gain in (source, accent, rose):
-        assert len(rgb_gain) == 4 and all(0 <= channel <= 1 for channel in rgb_gain[:3])
-        assert .30 <= rgb_gain[3] <= 1.30 + 1e-6
-    assert source[2] > source[0] and rose[0] > rose[2] > rose[1]
-    assert source[3] > rose[3]
-    assert accent[:3] == pytest.approx([.55, .78, 1])
-    assert tints["brake"]["甲"] == pytest.approx(accent)
-    assert tints["cruise"][0] < source[0] and tints["cruise"][3] == pytest.approx(source[3])
-    assert tints["reveal"]["丙"] == pytest.approx(rose)
-    tails, heads = zip(*result["radii"])
+    assert optics["idleFrames"] >= 3 and optics["idleExact"] and optics["sharp"], optics
+    assert optics["reveal"] == [1, 1] and optics["settled"], optics
+    assert optics["chargeChanges"] > 10 and optics["arrivalChanges"] > 10, optics
+
+    charge, sprint, brake = (np.asarray(result["motion"][phase]) for phase in ("charge", "sprint", "brake"))
+    assert charge[0, 0] < .05 and charge[-1, 0] > .95
+    assert np.all(np.diff(charge[:, 0]) >= 0) and np.all(np.diff(charge[:, 4]) <= 0)
+    assert np.all(np.diff(charge[:, 3]) >= 0), "Departure should increase apparent target size"
+    assert np.all(sprint[:, 0] == 1) and sprint[:, 2] == pytest.approx([54]*len(sprint))
+    assert brake[0, 0] > .95 and brake[-1, 0] < .01 and np.all(np.diff(brake[:, 0]) <= 0)
+    assert brake[0, 2] == pytest.approx(54, abs=.10) and brake[-1, 2] == pytest.approx(45, abs=.10)
+    assert np.all(np.diff(brake[:, 3]) >= 0), "Arrival should increase apparent target size"
+    distance = np.concatenate([phase[:, 1] for phase in (charge, sprint, brake)])
+    assert np.all(np.diff(distance) % 24 < .8), "Corridor distance must advance smoothly across phases"
+
+    projection = result["projection"]
+    tails, heads = zip(*projection["radii"])
     assert all(tail < head for tail, head in zip(tails, heads))
     assert 0 < heads[0] < heads[1] < heads[2] < 1
     assert 0 < tails[0] < tails[1] < tails[2] < 1
+    assert 2 <= projection["nearEdge"] <= 10.01
+    assert projection["midEdge"] == pytest.approx(0) and projection["nearCenter"] == pytest.approx(0)

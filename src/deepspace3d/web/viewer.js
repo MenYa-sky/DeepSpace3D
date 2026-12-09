@@ -173,35 +173,9 @@ uniform sampler2D cloudImage, starImage, warpImage;
 uniform float opticalScale;
 uniform float closeup_sharpen, zoom_factor;
 uniform vec4 grade;
-uniform vec4 flight;
-uniform vec4 warpOptical;
-uniform vec4 warpTint;
+uniform vec4 flight; // Scene opacity, corridor visibility, luma cut, edge feather.
 in vec2 ndc;
 out vec4 color;
-vec3 shoulder(vec3 light) {
-    vec3 excess = max(light - 0.76, 0.0);
-    return min(light, 0.76) + 0.24 * (1.0 - exp(-excess / 0.24));
-}
-vec3 compositeWarp(vec3 scene, ivec2 pixel) {
-    vec2 p = ndc * vec2(lens.y / lens.x,1);
-    float r = length(p);
-    vec2 direction = p / max(r,0.001);
-    float filaments = pow(0.5+0.5*sin(dot(direction,vec2(153,79))),7.0)
-                    * (0.52+0.48*sin(dot(direction,vec2(-64,111))+5.0*r));
-    float halo = exp(-2.4*r*r);
-    float mist = smoothstep(0.10,0.55,r)*exp(-0.9*r*r)*(0.12+0.23*filaments);
-    vec3 air = warpTint.rgb*warpTint.w*(0.075*halo + 0.32*mist);
-    vec3 combined = scene + texelFetch(warpImage,pixel,0).rgb + flight.z*flight.y*air;
-    float compression = flight.y;
-    if (warpOptical.z > 0.001) {
-        float r2 = dot(ndc,ndc);
-        float coreGlow = exp(-3.2*r2);
-        float broadHalo = 0.35*exp(-0.9*r2);
-        combined += warpOptical.z*warpTint.rgb*warpTint.w*(coreGlow + 0.60*broadHalo);
-        compression = max(compression,smoothstep(0.0,0.44,warpOptical.z));
-    }
-    return mix(combined,shoulder(combined),compression);
-}
 float neighbor_luma(ivec2 pixel, float center) {
     ivec2 last = textureSize(cloudImage,0) - ivec2(1);
     vec4 sum = texelFetch(cloudImage,clamp(pixel,ivec2(0),last),0);
@@ -225,30 +199,6 @@ vec3 toneScene(vec3 light, vec3 stars) {
     rgb = clamp(mix(vec3(dot(rgb,vec3(0.299,0.587,0.114))),rgb,grade.z),0.0,1.0);
     return rgb + grade.w*vec3(0.42,0.08,-0.46)*rgb*(1.0-rgb);
 }
-vec3 sampleScene(vec2 uv) {
-    uv = clamp(uv,0.0,1.0);
-    return toneScene(sceneLight(textureLod(cloudImage,uv,0.0),2.0*uv-1.0),textureLod(starImage,uv,0.0).rgb);
-}
-vec3 zoomStreaks(vec2 uv) {
-    vec2 dir = uv-0.5;
-    float radius = length(dir);
-    float stepScale = warpOptical.x*0.16*radius;
-    vec2 span = stepScale*dir/max(radius,1e-6);
-    vec2 dispersion = 0.018*warpOptical.y*dir;
-    vec3 sum = vec3(0);
-    float total = 0.0;
-    for (int i=0; i<10; ++i) {
-        float tap = 2.0*float(i)/9.0-1.0;
-        float weight = 1.0-0.75*tap*tap;
-        // A longer inward sampling tail carries source light outward on screen.
-        vec2 point = uv+(tap-0.5)*span;
-        sum += weight*vec3(sampleScene(point+dispersion).r,
-                           sampleScene(point).g,
-                           sampleScene(point-dispersion).b);
-        total += weight;
-    }
-    return sum/total;
-}
 vec3 sharpScene(ivec2 pixel) {
     vec4 sum = texelFetch(cloudImage,pixel,0);
     vec3 light = sceneLight(sum,ndc);
@@ -268,29 +218,21 @@ vec3 sharpScene(ivec2 pixel) {
 }
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
-    if (flight.x == 1.0 && flight.y == 0.0 && flight.w == 0.0 && all(equal(warpOptical,vec4(0)))) {
+    if (all(equal(flight,vec4(1,0,0,0)))) {
         color = vec4(sharpScene(pixel),1);
         return;
     }
-    float radialFade = 1.0;
+    float coverage = flight.x;
     if (flight.x > 0.0 && flight.w > 0.0) {
         float r = length((rayPhotoUV(ndc)-0.5)*vec2(aspect,1)/min(aspect,1.0));
-        radialFade = 1.0-smoothstep(0.0,0.45,flight.w)*smoothstep(0.28,0.50,r);
+        coverage *= 1.0-flight.w*smoothstep(0.27,0.49,r);
     }
-    if (flight.x == 0.0 || radialFade == 0.0) {
-        color = vec4(compositeWarp(vec3(0),pixel),1);
-        return;
+    vec3 rgb = flight.y > 0.0 ? texelFetch(warpImage,pixel,0).rgb : vec3(0);
+    if (coverage > 0.0) {
+        vec3 scene = sharpScene(pixel);
+        float organic = smoothstep(0.12,0.28,dot(scene,LUMA));
+        rgb += scene * coverage * mix(1.0,organic,flight.z);
     }
-    float streakWeight = smoothstep(0.001,0.22,warpOptical.x);
-    vec3 rgb = vec3(0);
-    if (streakWeight < 1.0) rgb = sharpScene(pixel);
-    if (streakWeight > 0.0) rgb = mix(rgb,zoomStreaks(0.5+0.5*ndc),streakWeight);
-    if (warpOptical.w > 0.001) {
-        float organic = smoothstep(0.025,0.22,dot(rgb,LUMA));
-        rgb *= mix(1.0,organic,warpOptical.w);
-    }
-    rgb *= flight.x*radialFade;
-    if (flight.y > 0.0 || warpOptical.z > 0.001) rgb = compositeWarp(rgb,pixel);
     color = vec4(rgb,1);
 }
 `;
@@ -301,64 +243,49 @@ layout(location=1) in float size;
 layout(location=2) in vec3 baseRGB;
 uniform vec2 viewport, flightLens;
 uniform float warpDistance, warpIntensity, corridorLength;
-out vec2 needle;
-flat out float radius, doppler, brightness, stretched;
+out vec2 shutterUV;
+flat out float brightness, trail;
 flat out vec3 starColor;
 void main() {
     float z = mod(corridorStar.z + warpDistance, corridorLength) - corridorLength;
-    float streakLen = mix(28.0,36.0,size) * pow(warpIntensity,1.5);
-    vec2 head = corridorStar.xy * flightLens / max(-z,0.06);
-    vec2 tail = corridorStar.xy * flightLens / (max(-z,0.06) + streakLen);
+    float depth = max(-z,0.06);
+    vec2 head = corridorStar.xy * flightLens / depth;
+    float streakLen = mix(0.35, 1.25, size) * warpIntensity;
+    float edge = max(abs(head.x),abs(head.y));
+    streakLen *= (1.0-smoothstep(5.0,10.0,depth))*smoothstep(0.63,0.97,edge);
+    vec2 tail = corridorStar.xy * flightLens / (depth + streakLen);
     vec2 velocity = (head-tail) * viewport * 0.5;
-    vec2 tangent = normalize(corridorStar.xy);
-    if (dot(velocity,velocity) > 1e-6) tangent = normalize(velocity);
+    float streakPixels = min(length(velocity),10.0);
+    vec2 radial = head * viewport;
+    vec2 tangent = radial / max(length(radial),1e-6);
     vec2 normal = vec2(-tangent.y,tangent.x);
     float along = float(gl_VertexID & 1);
     float across = 2.0 * float(gl_VertexID >> 1) - 1.0;
-    radius = length(tail * vec2(viewport.x / viewport.y,1));
-    float beamWidth = mix(1.55,3.9,size)*clamp(viewport.y/720.0,0.62,1.6);
-    float width = mix(mix(0.95,1.8,size),beamWidth,warpIntensity);
-    vec2 pixelOffset = width * (across*normal + (2.0*along-1.0)*tangent);
-    gl_Position = vec4(mix(tail,head,along) + 2.0*pixelOffset/viewport,0,1);
-    needle = vec2(along,across);
-    stretched = smoothstep(1.0,10.0,length(velocity));
-    float mu = -z / length(vec3(corridorStar.xy,z));
-    float beta = 0.91 * warpIntensity;
-    float shift = sqrt(1.0-beta*beta) / (1.0-beta*mu);
-    doppler = smoothstep(1.0,2.8,shift);
-    brightness = (0.15 + 1.15*pow(size,2.7)) * smoothstep(0.06,0.5,-z) *
-                 (1.0-0.85*smoothstep(0.79*corridorLength,corridorLength,-z));
-    starColor = baseRGB;
+    float width = mix(0.85, 2.0, size);
+    float x = mix(-streakPixels-width,width,along);
+    vec2 pixelOffset = x*tangent + width*across*normal;
+    gl_Position = vec4(head + 2.0*pixelOffset/viewport,0,1);
+    shutterUV = vec2(x/width,across);
+    trail = streakPixels/width;
+    float offAxis = length(corridorStar.xy)/depth;
+    brightness = (0.17 + 0.94*pow(size,2.4)) * smoothstep(0.06,0.5,-z)
+                 * (1.0-smoothstep(0.85*corridorLength,corridorLength,-z))
+                 * smoothstep(0.023,0.075,offAxis);
+    starColor = mix(baseRGB,vec3(0.88,0.95,1.0),0.10*warpIntensity);
 }
 `;
 const warpFS = `
-uniform float warpIntensity, warpVisibility;
-uniform vec2 viewport;
-uniform vec4 warpTint;
-in vec2 needle;
-flat in float radius, doppler, brightness, stretched;
+uniform float warpVisibility;
+in vec2 shutterUV;
+flat in float brightness, trail;
 flat in vec3 starColor;
 out vec4 color;
 void main() {
-    float u = needle.x, v = 1.65*needle.y;
-    float offset = 2.0*u-1.0;
-    float point = exp(-6.0*offset*offset);
-    float streak = smoothstep(0.0,0.22,u) * mix(0.42,1.0,sqrt(u)) * (1.0-smoothstep(0.97,1.0,u));
-    float core = exp(-7.0*v*v);
-    float aura = 0.38*exp(-1.6*v*v);
-    float highlight = max(doppler,smoothstep(0.55,0.96,u));
-    vec3 coreColor = mix(warpTint.rgb*mix(vec3(1),starColor,0.14),vec3(0.90,0.97,1.0),0.24*highlight);
-    vec3 auraColor = warpTint.rgb;
-    float r = length((2.0*gl_FragCoord.xy-viewport)/viewport.y);
-    float prism = smoothstep(0.40,0.55,1.0-starColor.b) * smoothstep(0.32,0.95,r)
-                * (1.0-smoothstep(0.65,0.98,u)) * warpIntensity * stretched;
-    coreColor = mix(coreColor,vec3(1.0,0.73,0.43),0.36*prism);
-    auraColor = mix(auraColor,vec3(1.0,0.65,0.32),0.52*prism);
-    float opening = smoothstep(0.11,0.36,r)*mix(0.29,1.0,smoothstep(0.18,0.88,r));
-    opening = mix(1.0,opening,warpIntensity);
-    float vignette = 1.0-0.20*smoothstep(0.8,1.85,radius)*warpIntensity;
-    color = vec4((coreColor*core + auraColor*aura*warpIntensity) * mix(point,streak,stretched)
-                 * brightness * vignette * opening * warpVisibility * (0.72*warpTint.w),0);
+    float x = shutterUV.x;
+    float v = length(vec2(x-clamp(x,-trail,0.0),shutterUV.y));
+    float psf = (exp(-7.5*v*v) + 0.18*exp(-2.2*v*v)) * (1.0-smoothstep(0.82,1.0,v));
+    float shutter = 1.0-0.67*smoothstep(0.3,1.0,trail)*(1.0-smoothstep(-max(0.7,trail),0.0,x));
+    color = vec4(starColor * (psf*shutter*brightness*warpVisibility),0);
 }
 `;
 
@@ -432,24 +359,29 @@ function instanceGeometry(gl, rows, stride, count, components, sprite=false) {
     return {vao,buffers:[buffer],count,sprite};
 }
 
-const corridorLength = 25;
+const corridorLength = 24.0, corridorCount = 780;
+// Approximate peak-normalized sRGB along the blackbody locus, sampled in log temperature.
+const blackbodyColors = [
+    [1,0.71,0.46], [1,0.85,0.69], [1,0.95,0.88], [0.93,0.95,1], [0.80,0.88,1], [0.70,0.82,1]
+];
 function warpGeometry(gl) {
     let seed = 0xad2913cf;
     function random() {
         seed = (Math.imul(seed,1664525)+1013904223) >>> 0;
         return seed / 4294967296;
     }
-    const count = 2400, rows = new Float32Array(count*7);
-    for (let i=0; i<count; ++i) {
+    const rows = new Float32Array(corridorCount*7);
+    for (let i=0; i<corridorCount; ++i) {
         const angle = random()*2*Math.PI;
-        // A hollow center and more near-axis stars than a uniform cross-section.
-        const radius = mix(0.92,10.6,random()**1.65);
-        const size = random()**1.4;
-        const tint = random();
+        const radius = 8.8*Math.sqrt(random());
+        const size = random()**1.7;
+        const temperature = (blackbodyColors.length-1)*random()**1.45;
+        const band = Math.floor(temperature), fraction = temperature-band;
+        const rgb = blackbodyColors[band].map((channel,j) => mix(channel,blackbodyColors[band+1][j],fraction));
         rows.set([radius*Math.cos(angle),radius*Math.sin(angle),corridorLength*random(),size,
-                  mix(0.70,1.00,tint),mix(0.85,0.70,tint),mix(1.00,0.43,tint)],i*7);
+                  ...rgb],i*7);
     }
-    return instanceGeometry(gl,rows,28,count,3);
+    return instanceGeometry(gl,rows,28,corridorCount,3);
 }
 
 async function resource(path, signal) {
@@ -470,35 +402,6 @@ function texture(gl, unit, filter) {
 }
 
 const sceneSamplers = ["geometryMap","underlay","foreground","alphaMap","dustMap","atlas"];
-const defaultWarpTint = [1,1,1,0.30];
-const paletteSize = 32;
-let paletteContext;
-function extractPalette(bitmap) {
-    paletteContext.drawImage(bitmap,0,0,paletteSize,paletteSize);
-    const pixels = paletteContext.getImageData(0,0,paletteSize,paletteSize).data;
-    let red=0, green=0, blue=0, luminance=0, total=0;
-    for (let i=0; i<pixels.length; i+=4) {
-        const r = pixels[i], g = pixels[i+1], b = pixels[i+2];
-        const luma = 0.2126*r + 0.7152*g + 0.0722*b;
-        if (luma <= 255*0.08) continue;
-        const peak = Math.max(r,g,b);
-        const saturation = (peak-Math.min(r,g,b))/peak;
-        const weight = luma*(0.4+saturation);
-        red += r*weight;
-        green += g*weight;
-        blue += b*weight;
-        luminance += luma*weight;
-        total += weight;
-    }
-    if (!total) return defaultWarpTint;
-    // Separate hue from exposure. Lift subtle color differences and soften vivid samples.
-    const peak = Math.max(red,green,blue);
-    const chroma = 1-Math.min(red,green,blue)/peak;
-    const strength = 1.35/(1+0.85*chroma);
-    const rgb = [red,green,blue].map(channel => 1-strength*(1-channel/peak));
-    const lumaGain = clamp((luminance/total)/(255*0.30),0.30,1.30);
-    return [...rgb,lumaGain];
-}
 
 function targetAccent(target) {
     const accent = target.accent;
@@ -532,7 +435,6 @@ async function fetchTarget(target) {
 
 async function loadTarget(gl, {scene,target,starBytes,names,blobs}) {
     const textures = [], meshes = {}, geometry = [];
-    let tint = defaultWarpTint;
     function destroy() {
         for (const tex of textures) gl.deleteTexture(tex);
         for (const {vao,buffers} of [...geometry,...Object.values(meshes)]) {
@@ -554,11 +456,6 @@ async function loadTarget(gl, {scene,target,starBytes,names,blobs}) {
         }
         try {
             if (gl.isContextLost()) throw Error("图形上下文已中断");
-            if (target && unit===1) {
-                tint = extractPalette(bitmap);
-                const accent = targetAccent(target);
-                if (accent) tint = [...accent,tint[3]];
-            }
             textures[unit] = texture(gl,unit,gl.LINEAR);
             gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,bitmap);
             if (gl.getError() !== gl.NO_ERROR) throw Error("无法上传纹理："+names[unit]);
@@ -580,7 +477,7 @@ async function loadTarget(gl, {scene,target,starBytes,names,blobs}) {
         ]));
         if (gl.getError() !== gl.NO_ERROR) throw Error("无法上传场景几何");
         if (target) await waitForGPU(gl);
-        return {scene,target,tint,textures,meshes,geometry,ranges,profiles,destroy};
+        return {scene,target,textures,meshes,geometry,ranges,profiles,destroy};
     } catch (error) {
         destroy();
         throw error;
@@ -633,7 +530,7 @@ function renderer(gl, galleryMode) {
     }
     function drawWarp(flight, viewport) {
         const {handle,u} = warpProg;
-        const focal = 1 / Math.tan(rad*flight.fov/2);
+        const focal = 1 / Math.tan(rad*flight.pose.fov/2);
         gl.bindFramebuffer(gl.FRAMEBUFFER,targets[2].fb);
         gl.clearColor(0,0,0,0);
         gl.clear(gl.COLOR_BUFFER_BIT);
@@ -647,7 +544,6 @@ function renderer(gl, galleryMode) {
             gl.uniform1f(u.warpIntensity,flight.intensity);
             gl.uniform1f(u.warpVisibility,flight.visibility);
             gl.uniform1f(u.corridorLength,corridorLength);
-            gl.uniform4fv(u.warpTint,flight.tint);
             gl.bindVertexArray(corridor.vao);
             gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,corridor.count);
         }
@@ -656,7 +552,7 @@ function renderer(gl, galleryMode) {
     const homeProfile = [[0,1,0],[0,1,1]];
     const floating = gl.getExtension("EXT_color_buffer_float");
     const targets = (galleryMode?[6,7,8]:[6,7]).map(unit => ({
-        unit,tex:texture(gl,unit,galleryMode && unit!==8 ? gl.LINEAR : gl.NEAREST),fb:gl.createFramebuffer()
+        unit,tex:texture(gl,unit,gl.NEAREST),fb:gl.createFramebuffer()
     }));
     let allocatedWidth = 0, allocatedHeight = 0, opticalScale = 1;
     function allocate(w,h,useFloat) {
@@ -747,12 +643,7 @@ function renderer(gl, galleryMode) {
         gl.bindFramebuffer(gl.FRAMEBUFFER,null);
         gl.bindVertexArray(null);
         use(resolve);
-        gl.uniform4f(resolve.u.flight,sceneAlpha,flight?.visibility ?? 0,flight?.intensity ?? 0,flight?.feather ?? 0);
-        if (galleryMode) {
-            gl.uniform4f(resolve.u.warpOptical,flight?.radialBlur ?? 0,flight?.chromatic ?? 0,
-                         flight?.flashPulse ?? 0,flight?.lumaCut ?? 0);
-            if (flight) gl.uniform4fv(resolve.u.warpTint,flight.tint);
-        }
+        gl.uniform4f(resolve.u.flight,sceneAlpha,flight?.visibility ?? 0,flight?.lumaCut ?? 0,flight?.feather ?? 0);
         gl.drawArrays(gl.TRIANGLES,0,3);
     }
     return {resize,draw};
@@ -830,8 +721,8 @@ async function discoverGallery() {
     return gallery;
 }
 
-const chargeSeconds = 0.85, sprintSeconds = 1.65, brakeSeconds = 0.95, sprintFov = 78;
-const revealAt = 0.45, revealSeconds = sprintSeconds - revealAt, revealAlpha = 0.85;
+const chargeSeconds = 0.75, sprintSeconds = 1.35, brakeSeconds = 0.95, sprintFov = 54;
+const revealSeconds = 1.35, revealAlpha = 0.88, cruiseSpeed = 15;
 function smooth(start,end,value) {
     const t = clamp((value-start)/(end-start),0,1);
     return t*t*(3-2*t);
@@ -850,13 +741,6 @@ async function start() {
     const gl = canvas.getContext("webgl2",{alpha:false,antialias:false,depth:false,stencil:false});
     if (!gl) throw Error("此浏览器未启用 WebGL2");
     const gallery = await discoverGallery();
-    if (gallery) {
-        // Prepare the sampling surface before any target's bitmap is decoded.
-        paletteContext = new OffscreenCanvas(paletteSize,paletteSize).getContext("2d",{alpha:false,willReadFrequently:true});
-        paletteContext.globalCompositeOperation = "copy";
-        paletteContext.fillRect(0,0,paletteSize,paletteSize);
-        paletteContext.getImageData(0,0,paletteSize,paletteSize);
-    }
     const targets = new Map(gallery?.targets.map(target => [target.id,target]));
     const requested = new URLSearchParams(location.search).get("target");
     const initial = targets.get(requested) ?? targets.get(gallery?.default) ?? gallery?.targets[0];
@@ -934,9 +818,9 @@ async function start() {
     function wake() {
         if (!pending && !document.hidden) pending=requestAnimationFrame(frame);
     }
-    function warpPhase(flight, phase) {
+    function warpPhase(flight, phase, time=0) {
         flight.phase = phase;
-        flight.time = 0;
+        flight.time = time;
         document.body.dataset.warp = phase;
     }
     function finishWarp() {
@@ -950,9 +834,10 @@ async function start() {
         if (!target || target === active.target || warp) return;
         const focused = destinationBar.contains(document.activeElement);
         const from = camera;
-        const away = {...home(Math.max(0.28,scene.home_z*0.22)), fov:sprintFov};
-        const flight = {from,away,focused,sourceTint:active.tint,tint:active.tint,
-                        time:0,distance:0,intensity:0,visibility:0,sceneAlpha:1,fov:from.fov};
+        const forward = basis(from).forward;
+        const travel = 0.78*Math.max(0.1,from.eye[2]);
+        const away = {...from,eye:from.eye.map((value,i) => value+travel*forward[i]),fov:sprintFov};
+        const flight = {from,away,focused,distance:0,intensity:0,visibility:0,sceneAlpha:1};
         warp = flight;
         clearInput();
         clearTimeout(noticeTimer);
@@ -973,15 +858,22 @@ async function start() {
         auto = preferTour && scene.tour_poses.length > 0;
         const first = auto ? fit(tourAt(scene,0)) : null;
         flight.end = first && (!$("safe").checked || insideBounds(scene,first)) ? first : fit(home());
-        flight.reveal = {...home(scene.home_z*11.5),fov:62};
-        flight.approach = {...flight.reveal,eye:[0,0,scene.home_z*5.2]};
+        flight.reveal = {...home(scene.home_z*12.5),fov:sprintFov};
+        flight.approach = {...flight.reveal,eye:[0,0,scene.home_z*3.6]};
         flight.revealStart = flight.time;
+        flight.revealDuration = Math.max(revealSeconds,sprintSeconds-flight.revealStart);
+        flight.brakeAt = flight.revealStart + flight.revealDuration;
+        // Match the forward camera velocity where the distant approach meets the brake.
+        const far = flight.reveal.eye[2], near = flight.approach.eye[2];
+        const approachSpeed = 2*near*Math.log(far/near)/flight.revealDuration;
+        flight.brakeEase = clamp(approachSpeed*brakeSeconds/Math.max(0.05,near-flight.end.eye[2]),1.1,3);
         updateHUD();
         updateMode();
     }
     function warpFrame(dt) {
         dt = Math.min(dt,0.05);
         const flight = warp;
+        const previousIntensity = flight.intensity;
         flight.time += dt;
         if (flight.error && flight.phase !== "recover") {
             flight.approach = flight.pose ?? flight.from;
@@ -990,33 +882,26 @@ async function start() {
             flight.resumeIntensity = flight.intensity;
             flight.resumeVisibility = flight.visibility;
             flight.resumeFeather = flight.feather ?? 0;
-            flight.resumeBlur = flight.radialBlur ?? 0;
             flight.resumeLumaCut = flight.lumaCut ?? 0;
-            flight.resumeTint = flight.tint;
             warpPhase(flight,"recover");
             $("notice").textContent = "目标暂未载入 · 请重试";
             $("notice").hidden = false;
             noticeTimer = setTimeout(() => { $("notice").hidden = true; },5200);
         }
-        if (flight.phase === "charge" && flight.time >= chargeSeconds) warpPhase(flight,"sprint");
-        if (flight.phase === "sprint" && flight.reveal && flight.time >= flight.revealStart + revealSeconds) {
-            warpPhase(flight,"brake");
+        if (flight.phase === "charge" && flight.time >= chargeSeconds) {
+            warpPhase(flight,"sprint",flight.time-chargeSeconds);
+        }
+        if (flight.phase === "sprint" && flight.reveal && flight.time >= flight.brakeAt) {
+            warpPhase(flight,"brake",flight.time-flight.brakeAt);
         }
         if (flight.phase === "charge") {
             const t = clamp(flight.time/chargeSeconds,0,1);
-            flight.pose = poseBetween(flight.from,flight.away,t**2.2);
-            flight.pose.fov = mix(flight.from.fov,sprintFov,smooth(0.12,1,t));
-            const shake = Math.sin(Math.PI*t)*t*0.011;
-            flight.pose.yaw += shake*(Math.sin(t*95) + 0.5*Math.cos(t*157));
-            flight.pose.pitch += shake*(Math.cos(t*113) + 0.5*Math.sin(t*179));
-            flight.sceneAlpha = 1-smooth(0.64,1,t);
-            flight.feather = smooth(0.18,0.92,t);
-            flight.intensity = 0.45*smooth(0.10,1,t);
-            flight.visibility = flight.intensity*smooth(0.38,1,t);
-            flight.radialBlur = smooth(0.22,1,t)**1.35;
-            flight.chromatic = 0.85*flight.radialBlur;
-            flight.flashPulse = 0.44*smooth(0.68,1,t);
-            flight.lumaCut = 0.55*smooth(0.25,0.95,t);
+            flight.pose = poseBetween(flight.from,flight.away,t*t);
+            flight.sceneAlpha = 1-smooth(0.50,1,t);
+            flight.feather = smooth(0.12,0.63,t);
+            flight.intensity = smooth(0,1,t);
+            flight.visibility = smooth(0,0.88,t);
+            flight.lumaCut = smooth(0.08,0.69,t);
         } else if (flight.phase === "sprint") {
             if (flight.assets) {
                 // Decoding and GPU uploads begin after the charge has finished.
@@ -1025,40 +910,30 @@ async function start() {
                 loadTarget(gl,assets).then(state => { flight.ready = state; })
                                      .catch(error => { flight.error = error; });
             }
-            if (flight.ready && !flight.reveal && flight.time >= revealAt) arrive(flight);
-            const arrival = flight.reveal ? smooth(0,revealSeconds,flight.time-flight.revealStart) : 0;
-            const blend = smooth(0,0.80,arrival);
-            const shift = smooth(0,0.28,flight.time)*(1-blend);
-            const tint = flight.sourceTint.map((value,i) => mix(value,active.tint[i],blend));
-            tint[0] *= 1-0.13*shift;
-            tint[1] *= 1-0.04*shift;
-            tint[2] = mix(tint[2],1,0.16*shift);
-            flight.tint = tint;
-            flight.pose = flight.reveal ? poseBetween(flight.reveal,flight.approach,arrival) : flight.away;
-            flight.sceneAlpha = revealAlpha*arrival;
+            if (flight.ready && !flight.reveal) arrive(flight);
+            const t = flight.reveal ? (flight.time-flight.revealStart)/flight.revealDuration : 0;
+            flight.pose = flight.away;
+            if (flight.reveal) {
+                const far = flight.reveal.eye[2], near = flight.approach.eye[2];
+                flight.pose = {...flight.reveal,eye:[0,0,far*(near/far)**(t*t)]};
+            }
+            flight.sceneAlpha = revealAlpha*smooth(0,0.58,t);
             flight.feather = 1;
-            flight.intensity = flight.visibility = mix(0.45,1,smooth(0,0.27,flight.time));
-            flight.radialBlur = 0.72*arrival;
-            flight.chromatic = 0.65*arrival;
-            flight.flashPulse = 0.44*(1-smooth(0,0.28,flight.time));
+            flight.intensity = flight.visibility = 1;
             flight.lumaCut = flight.reveal ? 1 : 0;
         } else {
             const t = clamp(flight.time/brakeSeconds,0,1);
             const recovering = flight.phase === "recover";
-            flight.tint = recovering
-                ? flight.resumeTint.map((value,i) => mix(value,active.tint[i],smooth(0,1,t)))
-                : active.tint;
-            flight.pose = poseBetween(flight.approach,flight.end,smooth(0,recovering?1:0.95,t));
-            flight.pose.fov = mix(flight.approach.fov,flight.end.fov,smooth(0,0.74,t));
-            flight.sceneAlpha = mix(recovering?flight.resumeAlpha:revealAlpha,1,smooth(0.04,0.89,t));
+            const eased = smooth(0,1,t);
+            const approach = recovering ? eased : 1-(1-t)**flight.brakeEase;
+            flight.pose = poseBetween(flight.approach,flight.end,approach);
+            flight.pose.fov = mix(flight.approach.fov,flight.end.fov,eased);
+            flight.sceneAlpha = mix(recovering?flight.resumeAlpha:revealAlpha,1,smooth(0,0.95,t));
             // Keep edge-clamped sky offscreen until the approach nearly fills the view.
-            flight.feather = (recovering?flight.resumeFeather:1)*(1-smooth(recovering?0:0.73,0.98,t));
-            flight.intensity = (recovering?flight.resumeIntensity:1)*(1-smooth(0,0.74,t));
-            flight.visibility = (recovering?flight.resumeVisibility:1)*(1-smooth(0.09,0.80,t));
-            flight.radialBlur = (recovering?flight.resumeBlur:0.78)*(1-smooth(0,0.62,t));
-            flight.chromatic = 0.75*flight.radialBlur;
-            flight.flashPulse = !recovering && t<0.30 ? 0.16*Math.sin(Math.PI*t/0.30) : 0;
-            flight.lumaCut = (recovering?flight.resumeLumaCut:1)*(1-smooth(0.18,0.88,t));
+            flight.feather = (recovering?flight.resumeFeather:1)*(1-smooth(recovering?0:0.70,1,t));
+            flight.intensity = (recovering?flight.resumeIntensity:1)*(1-eased);
+            flight.visibility = (recovering?flight.resumeVisibility:1)*(1-smooth(0.22,1,t));
+            flight.lumaCut = (recovering?flight.resumeLumaCut:1)*(1-smooth(0.44,1,t));
             if (t===1) {
                 camera = fit(flight.end);
                 finishWarp();
@@ -1068,11 +943,7 @@ async function start() {
                 return null;
             }
         }
-        if (flight.phase === "sprint") flight.fov = sprintFov;
-        else if (flight.phase === "brake") {
-            flight.fov = mix(sprintFov,flight.end.fov,smooth(0,0.74*brakeSeconds,flight.time));
-        } else flight.fov = flight.pose.fov;
-        flight.distance = (flight.distance + dt*(0.65+33*flight.intensity**1.5)) % corridorLength;
+        flight.distance = (flight.distance + dt*cruiseSpeed*0.5*(previousIntensity+flight.intensity)) % corridorLength;
         return flight;
     }
     function frame(now) {
