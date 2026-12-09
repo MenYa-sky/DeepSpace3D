@@ -648,9 +648,14 @@ function celestialRenderer(gl, targets) {
     }
     function setArc(path) {
         const vertices = [], count = Math.ceil(path.angle/(1.7*rad));
+        const raw = cross(path.at(0),path.at(1)), len = Math.hypot(...raw);
+        let arch = len > 1e-6 ? raw.map(v => v/len) : [0,0,1];
+        if (arch[2] < 0) arch = arch.map(v => -v);
+        const bow = 0.16*Math.sin(Math.min(path.angle,Math.PI*0.85)/2);
+        const curve = t => unit(path.at(t).map((v,k) => v + bow*Math.sin(Math.PI*t)*arch[k]));
         for (let i=0; i<count; i++) {
             const start = (i+.14)/count, end = (i+.66)/count;
-            vertices.push(...path.at(start),...path.at(end),start,end);
+            vertices.push(...curve(start),...curve(end),start,end);
         }
         update(arc,new Float32Array(vertices),8);
     }

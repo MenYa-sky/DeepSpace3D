@@ -418,9 +418,24 @@ def test_chromium_slew_progress_stable_idle_and_recovery(targets, tmp_path):
     assert len(bright) > 100
     assert np.count_nonzero(bright[:, 2] > .9 * bright[:, 3]) > 5  # warm pulse
     assert np.count_nonzero(bright[:, 2] < .8 * bright[:, 3]) > 40  # cool dashes
-    view = np.array([a, b]) @ np.asarray(arc["axes"]).reshape(3, 3).T
+    axes = np.asarray(arc["axes"]).reshape(3, 3).T
+    view = np.array([a, b]) @ axes
     start, end = (view[:, :2] / view[:, 2:] * arc["lens"] + 1) * [180, 120]
     along = (end - start) / np.linalg.norm(end - start)
-    distances = np.abs((bright[:, :2] - start) @ [-along[1], along[0]])
+    chord_distances = np.abs((bright[:, :2] - start) @ [-along[1], along[0]])
+    assert chord_distances.max() > 6.0  # bowed into a spherical dome curve rather than a flat chord
+    angle = np.arccos(np.clip(a @ b, -1.0, 1.0))
+    arch = np.cross(a, b)
+    arch = arch / np.linalg.norm(arch)
+    if arch[2] < 0:
+        arch = -arch
+    bow = 0.16 * np.sin(min(angle, np.pi * 0.85) / 2)
+    ts = np.linspace(0.0, 1.0, 240)[:, None]
+    slerp = (np.sin((1 - ts) * angle) * a + np.sin(ts * angle) * b) / np.sin(angle)
+    bowed = slerp + bow * np.sin(np.pi * ts) * arch
+    bowed /= np.linalg.norm(bowed, axis=1, keepdims=True)
+    curve_view = bowed @ axes
+    curve_pts = (curve_view[:, :2] / curve_view[:, 2:] * arc["lens"] + 1) * [180, 120]
+    distances = np.linalg.norm(bright[:, None, :2] - curve_pts[None, :, :], axis=2).min(axis=1)
     assert distances.max() < 1.6
     assert np.count_nonzero(distances > .65) > 15  # the bright ribbon spans more than a hairline
