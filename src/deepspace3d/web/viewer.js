@@ -169,11 +169,10 @@ void main() {
 }
 `;
 const resolveFS = cameraGLSL + surfaceGLSL + `
-uniform sampler2D cloudImage, starImage, warpImage;
+uniform sampler2D cloudImage, starImage;
 uniform float opticalScale;
 uniform float closeup_sharpen, zoom_factor;
 uniform vec4 grade;
-uniform vec4 flight; // Scene opacity, corridor visibility, luma cut, edge feather.
 in vec2 ndc;
 out vec4 color;
 float neighbor_luma(ivec2 pixel, float center) {
@@ -217,75 +216,112 @@ vec3 sharpScene(ivec2 pixel) {
     return toneScene(light,texelFetch(starImage,pixel,0).rgb);
 }
 void main() {
-    ivec2 pixel = ivec2(gl_FragCoord.xy);
-    if (all(equal(flight,vec4(1,0,0,0)))) {
-        color = vec4(sharpScene(pixel),1);
-        return;
-    }
-    float coverage = flight.x;
-    if (flight.x > 0.0 && flight.w > 0.0) {
-        float r = length((rayPhotoUV(ndc)-0.5)*vec2(aspect,1)/min(aspect,1.0));
-        coverage *= 1.0-flight.w*smoothstep(0.27,0.49,r);
-    }
-    vec3 rgb = flight.y > 0.0 ? texelFetch(warpImage,pixel,0).rgb : vec3(0);
-    if (coverage > 0.0) {
-        vec3 scene = sharpScene(pixel);
-        float organic = smoothstep(0.12,0.28,dot(scene,LUMA));
-        rgb += scene * coverage * mix(1.0,organic,flight.z);
-    }
-    color = vec4(rgb,1);
+    color = vec4(sharpScene(ivec2(gl_FragCoord.xy)),1);
 }
 `;
 
-const warpVS = `
-layout(location=0) in vec3 corridorStar;
-layout(location=1) in float size;
-layout(location=2) in vec3 baseRGB;
-uniform vec2 viewport, flightLens;
-uniform float warpDistance, warpIntensity, corridorLength;
-out vec2 shutterUV;
-flat out float brightness, trail;
-flat out vec3 starColor;
-void main() {
-    float z = mod(corridorStar.z + warpDistance, corridorLength) - corridorLength;
-    float depth = max(-z,0.06);
-    vec2 head = corridorStar.xy * flightLens / depth;
-    float streakLen = mix(0.35, 1.25, size) * warpIntensity;
-    float edge = max(abs(head.x),abs(head.y));
-    streakLen *= (1.0-smoothstep(5.0,10.0,depth))*smoothstep(0.63,0.97,edge);
-    vec2 tail = corridorStar.xy * flightLens / (depth + streakLen);
-    vec2 velocity = (head-tail) * viewport * 0.5;
-    float streakPixels = min(length(velocity),10.0);
-    vec2 radial = head * viewport;
-    vec2 tangent = radial / max(length(radial),1e-6);
-    vec2 normal = vec2(-tangent.y,tangent.x);
-    float along = float(gl_VertexID & 1);
-    float across = 2.0 * float(gl_VertexID >> 1) - 1.0;
-    float width = mix(0.85, 2.0, size);
-    float x = mix(-streakPixels-width,width,along);
-    vec2 pixelOffset = x*tangent + width*across*normal;
-    gl_Position = vec4(head + 2.0*pixelOffset/viewport,0,1);
-    shutterUV = vec2(x/width,across);
-    trail = streakPixels/width;
-    float offAxis = length(corridorStar.xy)/depth;
-    brightness = (0.17 + 0.94*pow(size,2.4)) * smoothstep(0.06,0.5,-z)
-                 * (1.0-smoothstep(0.85*corridorLength,corridorLength,-z))
-                 * smoothstep(0.023,0.075,offAxis);
-    starColor = mix(baseRGB,vec3(0.88,0.95,1.0),0.10*warpIntensity);
+const skyCameraGLSL = `
+uniform mat3 skyAxes;
+uniform vec2 skyLens;
+vec3 skyRay(vec2 screen) {
+    return normalize(skyAxes * vec3(screen/skyLens,1));
 }
 `;
-const warpFS = `
-uniform float warpVisibility;
-in vec2 shutterUV;
-flat in float brightness, trail;
-flat in vec3 starColor;
+const skyVS = skyCameraGLSL + `
+layout(location=0) in vec3 skyPosition;
+uniform vec2 shift;
+vec4 projectSky() {
+    vec3 view = skyPosition * skyAxes;
+    return vec4(view.xy*skyLens + shift*view.z, 0.0, view.z);
+}
+`;
+const milkyWayFS = skyCameraGLSL + `
+uniform sampler2D milkyWay;
+uniform float bandStrength;
+in vec2 ndc;
 out vec4 color;
 void main() {
-    float x = shutterUV.x;
-    float v = length(vec2(x-clamp(x,-trail,0.0),shutterUV.y));
-    float psf = (exp(-7.5*v*v) + 0.18*exp(-2.2*v*v)) * (1.0-smoothstep(0.82,1.0,v));
-    float shutter = 1.0-0.67*smoothstep(0.3,1.0,trail)*(1.0-smoothstep(-max(0.7,trail),0.0,x));
-    color = vec4(starColor * (psf*shutter*brightness*warpVisibility),0);
+    vec3 ray = skyRay(ndc);
+    const float pi = 3.141592653589793;
+    float ra = atan(ray.y, ray.x)/(2.0*pi);
+    float dec = asin(clamp(ray.z,-1.0,1.0))/pi;
+    color = vec4(vec3(0.006,0.008,0.012) + bandStrength*texture(milkyWay,vec2(ra,0.5-dec)).rgb, 1.0);
+}
+`;
+const skyStarsVS = skyVS + `
+layout(location=1) in float magnitude;
+layout(location=2) in vec3 rgb;
+uniform float pixelRatio;
+out vec3 starColor;
+out float brightness, coreSize;
+void main() {
+    gl_Position = projectSky();
+    float flux = pow(10.0,-0.4*(magnitude-1.0));
+    gl_PointSize = pixelRatio * (3.5 + 6.0*pow(flux,0.25));
+    brightness = min(1.25,0.72*pow(flux,0.25));
+    coreSize = 1.30 + 0.38*pow(flux,0.17);
+    starColor = rgb;
+}
+`;
+const skyStarsFS = `
+in vec3 starColor;
+in float brightness, coreSize;
+out vec4 color;
+void main() {
+    vec2 p = 2.0*gl_PointCoord-1.0;
+    float r = dot(p,p);
+    float star = (exp(-10.0*coreSize*r) + .22*exp(-4.5*r)) * (1.0-smoothstep(.63,1.0,r));
+    color = vec4(starColor * brightness * star,1);
+}
+`;
+const skyLinesVS = skyVS + `
+void main() { gl_Position = projectSky(); }
+`;
+const skyLinesFS = `
+uniform vec4 tint;
+out vec4 color;
+void main() { color = tint; }
+`;
+const skyMarkerVS = skyVS + `
+uniform float pixelRatio;
+void main() {
+    gl_Position = projectSky();
+    gl_PointSize = 19.0*pixelRatio;
+}
+`;
+const skyMarkerFS = `
+uniform float markerAlpha;
+out vec4 color;
+void main() {
+    vec2 p = abs(2.0*gl_PointCoord-1.0);
+    float diamond = p.x+p.y;
+    float ring = 1.0-smoothstep(.045,.14,abs(diamond-.34));
+    float glow = exp(-6.0*dot(p,p))*(1.0-smoothstep(.5,1.0,diamond));
+    color = vec4(.67,.85,.94,markerAlpha*(.69*ring+.24*glow));
+}
+`;
+const skyPhotoFS = skyCameraGLSL + `
+uniform sampler2D photo;
+uniform mat3 anchorAxes;
+uniform mat2 skyToImage;
+uniform vec2 photoFocal, photoScale;
+uniform float skyMix, photoOpacity;
+in vec2 ndc;
+out vec4 color;
+void main() {
+    vec3 local = skyRay(ndc) * anchorAxes;
+    vec2 plane = skyToImage * (local.xy/max(1e-5,local.z)) * photoFocal;
+    vec2 projected = plane * photoScale;
+    vec2 samplePos = mix(ndc,projected,skyMix);
+    vec3 rgb = texture(photo,samplePos*.5+.5).rgb;
+    float luma = dot(rgb,vec3(.2126,.7152,.0722));
+    vec2 imagePos = abs(samplePos/photoScale);
+    float edge = 1.0-max(imagePos.x,imagePos.y);
+    float feather = smoothstep(0.0,.44,edge);
+    float brightness = smoothstep(.025,.24,luma);
+    float opacity = photoOpacity * float(local.z > 0.0) * feather * mix(.18,1.0,brightness);
+    opacity = mix(1.0,opacity,skyMix);
+    color = vec4(rgb*opacity,opacity);
 }
 `;
 
@@ -359,31 +395,6 @@ function instanceGeometry(gl, rows, stride, count, components, sprite=false) {
     return {vao,buffers:[buffer],count,sprite};
 }
 
-const corridorLength = 24.0, corridorCount = 780;
-// Approximate peak-normalized sRGB along the blackbody locus, sampled in log temperature.
-const blackbodyColors = [
-    [1,0.71,0.46], [1,0.85,0.69], [1,0.95,0.88], [0.93,0.95,1], [0.80,0.88,1], [0.70,0.82,1]
-];
-function warpGeometry(gl) {
-    let seed = 0xad2913cf;
-    function random() {
-        seed = (Math.imul(seed,1664525)+1013904223) >>> 0;
-        return seed / 4294967296;
-    }
-    const rows = new Float32Array(corridorCount*7);
-    for (let i=0; i<corridorCount; ++i) {
-        const angle = random()*2*Math.PI;
-        const radius = 8.8*Math.sqrt(random());
-        const size = random()**1.7;
-        const temperature = (blackbodyColors.length-1)*random()**1.45;
-        const band = Math.floor(temperature), fraction = temperature-band;
-        const rgb = blackbodyColors[band].map((channel,j) => mix(channel,blackbodyColors[band+1][j],fraction));
-        rows.set([radius*Math.cos(angle),radius*Math.sin(angle),corridorLength*random(),size,
-                  ...rgb],i*7);
-    }
-    return instanceGeometry(gl,rows,28,corridorCount,3);
-}
-
 async function resource(path, signal) {
     const response = await fetch(path,{signal});
     if (!response.ok) throw Error("读取失败：" + path);
@@ -415,13 +426,14 @@ async function fetchTarget(target) {
     const base = new URL(target ? target.path.replace(/\/$/,"")+"/" : "./",document.baseURI);
     const controller = new AbortController();
     const get = file => resource(new URL(file,base),controller.signal);
-    const manifest = await fetch(new URL("manifest.json",base),{signal:controller.signal});
-    const legacy = !target && manifest.status===404;
-    if (!legacy && !manifest.ok) throw Error("读取失败：manifest.json");
-    const scene = await (legacy ? await get("scene.json") : manifest).json();
-    const names = [legacy?"geometry.png":"geometry.webp", "underlay.webp", "foreground.webp",
-                   legacy?"foreground_alpha.png":"alpha.webp", legacy?"dust.png":"dust.webp", "sprites.webp"];
+    const timeout = target ? setTimeout(() => controller.abort(),30_000) : undefined;
     try {
+        const manifest = await fetch(new URL("manifest.json",base),{signal:controller.signal});
+        const legacy = !target && manifest.status===404;
+        if (!legacy && !manifest.ok) throw Error("读取失败：manifest.json");
+        const scene = await (legacy ? await get("scene.json") : manifest).json();
+        const names = [legacy?"geometry.png":"geometry.webp", "underlay.webp", "foreground.webp",
+                       legacy?"foreground_alpha.png":"alpha.webp", legacy?"dust.png":"dust.webp", "sprites.webp"];
         const [starBytes,...blobs] = await Promise.all([
             get("stars.bin").then(response => response.arrayBuffer()),
             ...names.map(file => get(file).then(response => response.blob()))
@@ -430,6 +442,8 @@ async function fetchTarget(target) {
     } catch (error) {
         controller.abort();
         throw error;
+    } finally {
+        clearTimeout(timeout);
     }
 }
 
@@ -498,15 +512,151 @@ async function waitForGPU(gl) {
     } finally { gl.deleteSync(fence); }
 }
 
-function renderer(gl, galleryMode) {
+async function fetchSky(path) {
+    if (path !== "sky") return null;
+    const signal = AbortSignal.timeout(20_000);
+    const [stars, figures, band] = await Promise.all([
+        resource("sky/sky_stars.bin",signal).then(r => r.arrayBuffer()),
+        resource("sky/constellations.json",signal).then(r => r.json()),
+        resource("sky/milky_way.webp",signal).then(r => r.blob())
+    ]);
+    return {stars,figures:figures.constellations,band};
+}
+
+function celestialRenderer(gl, targets) {
+    const milkyWayProg = program(gl,screenVS,milkyWayFS);
+    const skyStarsProg = program(gl,skyStarsVS,skyStarsFS);
+    const skyLinesProg = program(gl,skyLinesVS,skyLinesFS);
+    const skyMarkerProg = program(gl,skyMarkerVS,skyMarkerFS);
+    const skyPhotoProg = program(gl,screenVS,skyPhotoFS);
+    const bandTexture = texture(gl,9,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));
+    gl.useProgram(milkyWayProg.handle);
+    gl.uniform1i(milkyWayProg.u.milkyWay,9);
+    gl.useProgram(skyPhotoProg.handle);
+    gl.uniform1i(skyPhotoProg.u.photo,8);
+
+    function mesh() {
+        const vao = gl.createVertexArray(), buffer = gl.createBuffer();
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+        gl.enableVertexAttribArray(0);
+        return {vao,buffer,count:0};
+    }
+    const stars = mesh();
+    gl.vertexAttribPointer(0,3,gl.FLOAT,false,20,0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1,1,gl.FLOAT,false,20,12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2,3,gl.UNSIGNED_BYTE,true,20,16);
+    function lines() {
+        const result = mesh();
+        gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);
+        gl.bindVertexArray(null);
+        return result;
+    }
+    const figures = lines(), arc = lines(), markers = lines();
+    function update(mesh, vertices, stride=3) {
+        gl.bindBuffer(gl.ARRAY_BUFFER,mesh.buffer);
+        gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
+        mesh.count = vertices.byteLength/(stride*(vertices.BYTES_PER_ELEMENT ?? 1));
+    }
+    update(markers,new Float32Array(targets.flatMap(target => target.anchor.dir)));
+
+    async function upload(data) {
+        if (!data) return;
+        if (!data.stars.byteLength || data.stars.byteLength%20) throw Error("Invalid sky star catalog");
+        const vertices = [];
+        for (const figure of Object.values(data.figures)) for (const polyline of figure.lines) {
+            for (let i=1; i<polyline.length; i++) {
+                const segment = greatCircle(skyVector(...polyline[i-1]),skyVector(...polyline[i]));
+                const steps = Math.max(1,Math.ceil(segment.angle/rad));
+                for (let j=0; j<steps; j++) vertices.push(...segment.at(j/steps),...segment.at((j+1)/steps));
+            }
+        }
+        const bitmap = await createImageBitmap(data.band,{colorSpaceConversion:"none"});
+        try {
+            gl.activeTexture(gl.TEXTURE0+9);
+            gl.bindTexture(gl.TEXTURE_2D,bandTexture);
+            gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,bitmap);
+            update(stars,data.stars,20);
+            update(figures,new Float32Array(vertices));
+        } finally { bitmap.close(); }
+    }
+    function setArc(path) {
+        const vertices = [], count = Math.max(1,Math.ceil(path.angle/(.9*rad)));
+        for (let i=0; i<count; i++) {
+            vertices.push(...path.at((i+.1)/count),...path.at((i+.38)/count));
+        }
+        update(arc,new Float32Array(vertices));
+    }
+    function use({handle,u}, flight, viewport) {
+        gl.useProgram(handle);
+        const {right,up,dir,fov} = flight.sky;
+        const focal = 1/Math.tan(fov*rad/2);
+        gl.uniformMatrix3fv(u.skyAxes,false,[...right,...up,...dir]);
+        gl.uniform2f(u.skyLens,focal/viewport,focal);
+        if (u.shift) gl.uniform2f(u.shift,0,0);
+        if (u.pixelRatio) gl.uniform1f(u.pixelRatio,canvas.height/Math.max(1,canvas.clientHeight));
+        return u;
+    }
+    function draw(flight, camera, scene) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+        gl.bindVertexArray(null);
+        gl.disable(gl.BLEND);
+        const band = use(milkyWayProg,flight,camera.viewport);
+        // Keep the 1024 px dust map subdued when a narrow view magnifies its texels.
+        gl.uniform1f(band.bandStrength,mix(.32,.88,smooth(11,48,flight.sky.fov)));
+        gl.drawArrays(gl.TRIANGLES,0,3);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE,gl.ONE);
+        use(skyStarsProg,flight,camera.viewport);
+        gl.bindVertexArray(stars.vao);
+        if (stars.count) gl.drawArrays(gl.POINTS,0,stars.count);
+        gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+        if (flight.lines > 0) {
+            const u = use(skyLinesProg,flight,camera.viewport);
+            for (const [batch,opacity] of [[figures,.28],[arc,.35]]) {
+                gl.uniform4f(u.tint,.604,.831,.910,opacity*flight.lines/4);
+                gl.bindVertexArray(batch.vao);
+                // Average four subpixel samples to keep one-pixel strokes soft.
+                for (const x of [-.5,.5]) for (const y of [-.5,.5]) {
+                    gl.uniform2f(u.shift,x/canvas.width,y/canvas.height);
+                    gl.drawArrays(gl.LINES,0,batch.count);
+                }
+            }
+            const marker = use(skyMarkerProg,flight,camera.viewport);
+            gl.uniform1f(marker.markerAlpha,.62*flight.lines);
+            gl.bindVertexArray(markers.vao);
+            gl.drawArrays(gl.POINTS,0,markers.count);
+        }
+        if (flight.photoOpacity > 0 || flight.skyMix < 1) {
+            gl.bindVertexArray(null);
+            gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+            const u = use(skyPhotoProg,flight,camera.viewport);
+            const {east,north,dir,matrix,fov} = flight.photo.anchor;
+            gl.uniformMatrix3fv(u.anchorAxes,false,[...east,...north,...dir]);
+            gl.uniformMatrix2fv(u.skyToImage,false,matrix);
+            gl.uniform2f(u.photoFocal,...fov.map(value => 1/Math.tan(value*rad/2)));
+            const lens = camera.lens/scene.home_z;
+            gl.uniform2f(u.photoScale,lens*scene.aspect/camera.viewport,lens);
+            gl.uniform1f(u.skyMix,flight.skyMix);
+            gl.uniform1f(u.photoOpacity,flight.photoOpacity);
+            gl.drawArrays(gl.TRIANGLES,0,3);
+        }
+        gl.disable(gl.BLEND);
+    }
+    return {upload,setArc,draw};
+}
+
+function renderer(gl, celestial) {
     const cloud = program(gl,cloudVS,cloudFS);
     const stars = program(gl,starVS,starFS);
     const resolve = program(gl,screenVS,resolveFS);
-    const warpProg = galleryMode ? program(gl,warpVS,warpFS) : null;
-    const corridor = galleryMode ? warpGeometry(gl) : null;
     for (const {handle,u} of [cloud,stars,resolve]) {
         gl.useProgram(handle);
-        [...sceneSamplers,"cloudImage","starImage","warpImage"].forEach((name,unit) => {
+        [...sceneSamplers,"cloudImage","starImage"].forEach((name,unit) => {
             if (name in u) gl.uniform1i(u[name],unit);
         });
     }
@@ -528,30 +678,10 @@ function renderer(gl, galleryMode) {
         }
         gl.uniform4f(resolve.u.grade,grade.exposure,grade.contrast,grade.saturation,grade.temperature);
     }
-    function drawWarp(flight, viewport) {
-        const {handle,u} = warpProg;
-        const focal = 1 / Math.tan(rad*flight.pose.fov/2);
-        gl.bindFramebuffer(gl.FRAMEBUFFER,targets[2].fb);
-        gl.clearColor(0,0,0,0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        if (flight.visibility > 0) {
-            gl.enable(gl.BLEND);
-            gl.blendFunc(gl.ONE,gl.ONE);
-            gl.useProgram(handle);
-            gl.uniform2f(u.viewport,allocatedWidth,allocatedHeight);
-            gl.uniform2f(u.flightLens,focal/viewport,focal);
-            gl.uniform1f(u.warpDistance,flight.distance);
-            gl.uniform1f(u.warpIntensity,flight.intensity);
-            gl.uniform1f(u.warpVisibility,flight.visibility);
-            gl.uniform1f(u.corridorLength,corridorLength);
-            gl.bindVertexArray(corridor.vao);
-            gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,corridor.count);
-        }
-    }
     const smallScreen = matchMedia("(pointer: coarse), (max-width: 700px)");
     const homeProfile = [[0,1,0],[0,1,1]];
     const floating = gl.getExtension("EXT_color_buffer_float");
-    const targets = (galleryMode?[6,7,8]:[6,7]).map(unit => ({
+    const targets = (celestial?[6,7,8]:[6,7]).map(unit => ({
         unit,tex:texture(gl,unit,gl.NEAREST),fb:gl.createFramebuffer()
     }));
     let allocatedWidth = 0, allocatedHeight = 0, opticalScale = 1;
@@ -560,8 +690,9 @@ function renderer(gl, galleryMode) {
         for (const {unit,tex,fb} of targets) {
             gl.activeTexture(gl.TEXTURE0+unit);
             gl.bindTexture(gl.TEXTURE_2D,tex);
-            gl.texImage2D(gl.TEXTURE_2D,0,useFloat?gl.RGBA16F:gl.RGBA8,w,h,0,gl.RGBA,
-                          useFloat?gl.HALF_FLOAT:gl.UNSIGNED_BYTE,null);
+            const hdr = useFloat && unit !== 8;
+            gl.texImage2D(gl.TEXTURE_2D,0,hdr?gl.RGBA16F:gl.RGBA8,w,h,0,gl.RGBA,
+                          hdr?gl.HALF_FLOAT:gl.UNSIGNED_BYTE,null);
             gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
             gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,tex,0);
             ok = (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) && ok;
@@ -577,11 +708,6 @@ function renderer(gl, galleryMode) {
             canvas.height = height;
             const hdr = floating && allocate(width,height,true);
             if (!hdr && !allocate(width,height,false)) throw Error("无法创建渲染缓冲区");
-            if (!galleryMode) {
-                // Complete every active sampler even when the warp branch is idle.
-                gl.activeTexture(gl.TEXTURE0+8);
-                gl.bindTexture(gl.TEXTURE_2D,targets[1].tex);
-            }
             opticalScale = hdr ? 1 : 0.25;
             allocatedWidth = width;
             allocatedHeight = height;
@@ -592,10 +718,7 @@ function renderer(gl, galleryMode) {
     function draw(state, camera, flight) {
         const {scene,meshes,geometry,profiles,textures} = state;
         configure(state);
-        // The receding/revealing cloud covers a fraction of the viewport.
-        // Restore full geometry and slices as it comes back into view.
-        const distant = flight && camera.eye[2] > 1.65*scene.home_z && flight.sceneAlpha < 0.85;
-        const tier = smallScreen.matches || distant ? "mobile" : "desktop";
+        const tier = smallScreen.matches ? "mobile" : "desktop";
         const mesh = meshes[tier];
         const {right,up,forward} = basis(camera);
         function use({handle,u}) {
@@ -606,8 +729,8 @@ function renderer(gl, galleryMode) {
             if (u.zoom_factor) gl.uniform1f(u.zoom_factor,scene.home_z / Math.max(0.05,Math.abs(camera.eye[2])));
             if (u.opticalScale) gl.uniform1f(u.opticalScale,opticalScale);
         }
-        const sceneAlpha = flight?.sceneAlpha ?? 1;
-        if (sceneAlpha > 0) {
+        const drawPhoto = !flight || flight.photoOpacity > 0 || flight.skyMix < 1;
+        if (drawPhoto) {
             textures.forEach((tex,unit) => {
                 gl.activeTexture(gl.TEXTURE0+unit);
                 gl.bindTexture(gl.TEXTURE_2D,tex);
@@ -637,14 +760,13 @@ function renderer(gl, galleryMode) {
                 gl.bindVertexArray(batch.vao);
                 gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,batch.count);
             }
+            gl.disable(gl.BLEND);
+            gl.bindFramebuffer(gl.FRAMEBUFFER,flight ? targets[2].fb : null);
+            gl.bindVertexArray(null);
+            use(resolve);
+            gl.drawArrays(gl.TRIANGLES,0,3);
         }
-        if (flight) drawWarp(flight,camera.viewport);
-        gl.disable(gl.BLEND);
-        gl.bindFramebuffer(gl.FRAMEBUFFER,null);
-        gl.bindVertexArray(null);
-        use(resolve);
-        gl.uniform4f(resolve.u.flight,sceneAlpha,flight?.visibility ?? 0,flight?.lumaCut ?? 0,flight?.feather ?? 0);
-        gl.drawArrays(gl.TRIANGLES,0,3);
+        if (flight) celestial.draw(flight,camera,scene);
     }
     return {resize,draw};
 }
@@ -721,8 +843,67 @@ async function discoverGallery() {
     return gallery;
 }
 
-const chargeSeconds = 0.75, sprintSeconds = 1.35, brakeSeconds = 0.95, sprintFov = 54;
-const revealSeconds = 1.35, revealAlpha = 0.88, cruiseSpeed = 15;
+const pullbackSeconds = 1.25, slewSeconds = 1.55, zoomSeconds = 1.30, wideFov = 58;
+const cross = (a,b) => [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const unit = vector => {
+    const length = Math.hypot(...vector);
+    return vector.map(value => value/length);
+};
+function skyVector(ra,dec) {
+    const a = ra*rad, d = dec*rad;
+    return [Math.cos(a)*Math.cos(d),Math.sin(a)*Math.cos(d),Math.sin(d)];
+}
+function skyAnchor(target,index) {
+    // Assign positions to version 1 galleries published before WCS metadata.
+    const ra = target.ra_deg ?? (23.5+137.507764*index)%360;
+    const dec = target.dec_deg ?? 25*Math.cos(2*index);
+    const dir = skyVector(ra,dec);
+    const east = [-Math.sin(ra*rad),Math.cos(ra*rad),0];
+    const north = cross(dir,east);
+    const [[a,b],[c,d]] = target.sky_to_image ?? [[-1,0],[0,1]];
+    const handedness = Math.sign(a*d-b*c);
+    const photoUp = unit(east.map((v,i) => handedness*(a*north[i]-b*v)));
+    return {dir,east,north,photoUp,matrix:[a,c,b,d],fov:target.fov_deg ?? [16,10]};
+}
+function greatCircle(from,to) {
+    const axis = cross(from,to);
+    const sine = Math.hypot(...axis), cosine = clamp(dot(from,to),-1,1);
+    // Antipodes admit infinitely many arcs. Choose one deterministically.
+    const normal = sine > 1e-12 ? unit(axis) :
+        unit(cross(from,Math.abs(from[2]) < .9 ? [0,0,1] : [1,0,0]));
+    const angle = Math.atan2(sine,cosine), tangent = cross(normal,from);
+    return {
+        angle,
+        at(t) {
+            if (t <= 0) return from;
+            if (t >= 1) return to;
+            return from.map((v,i) => v*Math.cos(t*angle)+tangent[i]*Math.sin(t*angle));
+        },
+        transport(vector,t) {
+            const c = Math.cos(t*angle), s = Math.sin(t*angle);
+            const skew = cross(normal,vector), axial = dot(normal,vector);
+            return vector.map((v,i) => c*v+s*skew[i]+(1-c)*axial*normal[i]);
+        }
+    };
+}
+function rollBetween(dir,from,to,t) {
+    const angle = Math.atan2(dot(dir,cross(from,to)),dot(from,to))*t;
+    const side = cross(dir,from);
+    return from.map((v,i) => Math.cos(angle)*v+Math.sin(angle)*side[i]);
+}
+function skyPose(dir,up,fov) {
+    return {dir,up,right:cross(dir,up),fov};
+}
+function skyTrack(path,upA,upB) {
+    const end = path.at(1);
+    const transported = path.transport(upA,1);
+    const correction = Math.atan2(dot(end,cross(transported,upB)),dot(transported,upB));
+    return (t,fov) => {
+        const dir = path.at(t), up = path.transport(upA,t), right = cross(dir,up);
+        const angle = correction*t;
+        return skyPose(dir,up.map((v,i) => v*Math.cos(angle)+right[i]*Math.sin(angle)),fov);
+    };
+}
 function smooth(start,end,value) {
     const t = clamp((value-start)/(end-start),0,1);
     return t*t*(3-2*t);
@@ -741,18 +922,21 @@ async function start() {
     const gl = canvas.getContext("webgl2",{alpha:false,antialias:false,depth:false,stencil:false});
     if (!gl) throw Error("此浏览器未启用 WebGL2");
     const gallery = await discoverGallery();
-    const targets = new Map(gallery?.targets.map(target => [target.id,target]));
+    const targets = new Map(gallery?.targets.map((target,i) => [target.id,{...target,anchor:skyAnchor(target,i)}]));
+    const skyAssets = fetchSky(gallery?.sky).catch(() => null);
     const requested = new URLSearchParams(location.search).get("target");
-    const initial = targets.get(requested) ?? targets.get(gallery?.default) ?? gallery?.targets[0];
+    const initial = targets.get(requested) ?? targets.get(gallery?.default) ?? targets.values().next().value;
     let active = await loadTarget(gl,await fetchTarget(initial));
     let scene = active.scene;
-    const gpu = renderer(gl,Boolean(gallery));
-    const home = (z=scene.home_z) => ({eye:[0,0,z],yaw:0,pitch:0,roll:0,fov:scene.fov_y_deg,frameAspect:scene.aspect});
+    const celestial = gallery && celestialRenderer(gl,[...targets.values()]);
+    const gpu = renderer(gl,celestial);
+    if (celestial) skyAssets.then(celestial.upload).catch(error => console.warn("天空背景载入失败",error));
+    const home = () => ({eye:[0,0,scene.home_z],yaw:0,pitch:0,roll:0,fov:scene.fov_y_deg,frameAspect:scene.aspect});
     let camera = home(), viewport = gpu.resize(), auto = scene.tour_poses.length>0;
     let elapsed = 0, previous = null, pending = 0, noticeTimer;
     let warp = null, preferTour = true;
     const keys = new Set(), pointers = new Map();
-    const destinationBar = $("destinations"), buttons = new Map();
+    const destinationBar = $("destinations"), buttons = new Map(), caption = $("sky-caption");
     if (gallery) {
         for (const target of targets.values()) {
             const button = document.createElement("button");
@@ -826,25 +1010,29 @@ async function start() {
     function finishWarp() {
         warp = null;
         delete document.body.dataset.warp;
+        caption.hidden = true;
+        caption.textContent = "";
         destinationBar.removeAttribute("aria-busy");
         for (const button of buttons.values()) button.removeAttribute("aria-disabled");
     }
     function requestWarp(id) {
         const target = typeof id === "string" && targets.get(id);
         if (!target || target === active.target || warp) return;
-        const focused = destinationBar.contains(document.activeElement);
-        const from = camera;
-        const forward = basis(from).forward;
-        const travel = 0.78*Math.max(0.1,from.eye[2]);
-        const away = {...from,eye:from.eye.map((value,i) => value+travel*forward[i]),fov:sprintFov};
-        const flight = {from,away,focused,distance:0,intensity:0,visibility:0,sceneAlpha:1};
+        const from = camera, source = active.target;
+        const a = source.anchor, b = target.anchor;
+        const path = greatCircle(a.dir,b.dir);
+        const flight = {
+            from,source,target,track:skyTrack(path,a.north,b.north),
+            focused:destinationBar.contains(document.activeElement),progress:0,photo:source
+        };
         warp = flight;
+        celestial.setArc(path);
         clearInput();
         clearTimeout(noticeTimer);
         $("notice").hidden = true;
         destinationBar.setAttribute("aria-busy","true");
         for (const button of buttons.values()) button.setAttribute("aria-disabled","true");
-        warpPhase(flight,"charge");
+        warpPhase(flight,"pullback");
         fetchTarget(target).then(assets => { flight.assets = assets; })
                            .catch(error => { flight.error = error; });
         wake();
@@ -858,92 +1046,102 @@ async function start() {
         auto = preferTour && scene.tour_poses.length > 0;
         const first = auto ? fit(tourAt(scene,0)) : null;
         flight.end = first && (!$("safe").checked || insideBounds(scene,first)) ? first : fit(home());
-        flight.reveal = {...home(scene.home_z*12.5),fov:sprintFov};
-        flight.approach = {...flight.reveal,eye:[0,0,scene.home_z*3.6]};
-        flight.revealStart = flight.time;
-        flight.revealDuration = Math.max(revealSeconds,sprintSeconds-flight.revealStart);
-        flight.brakeAt = flight.revealStart + flight.revealDuration;
-        // Match the forward camera velocity where the distant approach meets the brake.
-        const far = flight.reveal.eye[2], near = flight.approach.eye[2];
-        const approachSpeed = 2*near*Math.log(far/near)/flight.revealDuration;
-        flight.brakeEase = clamp(approachSpeed*brakeSeconds/Math.max(0.05,near-flight.end.eye[2]),1.1,3);
+        flight.photo = flight.target;
         updateHUD();
         updateMode();
+        warpPhase(flight,"zoomin");
+    }
+    function label(target,opacity) {
+        caption.hidden = opacity <= 0;
+        if (caption.hidden) return;
+        const title = target.coords_label ? target.name+" · "+target.coords_label : target.name;
+        if (caption.textContent !== title) caption.textContent = title;
+        caption.style.opacity = opacity;
+    }
+    function photoSkyFov(target,pose) {
+        const lensRatio = fit({...pose}).lens/scene.home_z;
+        return 2*Math.atan(Math.tan(target.anchor.fov[1]*rad/2)/lensRatio)/rad;
+    }
+    function startRecovery(flight) {
+        const a = flight.source.anchor;
+        const last = flight.sky ?? skyPose(a.dir,a.photoUp,photoSkyFov(flight.source,flight.from));
+        flight.recovery = {
+            track:skyTrack(greatCircle(last.dir,a.dir),last.up,a.photoUp),
+            fov:last.fov, lines:flight.lines ?? 0, skyMix:flight.skyMix ?? 0,
+            photoOpacity:flight.photoOpacity ?? 1, pose:flight.pose ?? flight.from
+        };
+        warpPhase(flight,"recover");
+        $("notice").textContent = "目标暂未载入 · 请重试";
+        $("notice").hidden = false;
+        noticeTimer = setTimeout(() => { $("notice").hidden = true; },5200);
+    }
+    function settle(flight,pose) {
+        camera = fit(pose);
+        finishWarp();
+        if (flight.focused && document.activeElement === document.body) {
+            buttons.get(active.target.id).focus({preventScroll:true});
+        }
+        return null;
     }
     function warpFrame(dt) {
-        dt = Math.min(dt,0.05);
         const flight = warp;
-        const previousIntensity = flight.intensity;
         flight.time += dt;
-        if (flight.error && flight.phase !== "recover") {
-            flight.approach = flight.pose ?? flight.from;
-            flight.end = flight.from;
-            flight.resumeAlpha = flight.sceneAlpha;
-            flight.resumeIntensity = flight.intensity;
-            flight.resumeVisibility = flight.visibility;
-            flight.resumeFeather = flight.feather ?? 0;
-            flight.resumeLumaCut = flight.lumaCut ?? 0;
-            warpPhase(flight,"recover");
-            $("notice").textContent = "目标暂未载入 · 请重试";
-            $("notice").hidden = false;
-            noticeTimer = setTimeout(() => { $("notice").hidden = true; },5200);
+        if (flight.error && flight.phase !== "recover") startRecovery(flight);
+        if (flight.phase === "pullback" && flight.time >= pullbackSeconds) {
+            warpPhase(flight,"slew",flight.time-pullbackSeconds);
         }
-        if (flight.phase === "charge" && flight.time >= chargeSeconds) {
-            warpPhase(flight,"sprint",flight.time-chargeSeconds);
-        }
-        if (flight.phase === "sprint" && flight.reveal && flight.time >= flight.brakeAt) {
-            warpPhase(flight,"brake",flight.time-flight.brakeAt);
-        }
-        if (flight.phase === "charge") {
-            const t = clamp(flight.time/chargeSeconds,0,1);
-            flight.pose = poseBetween(flight.from,flight.away,t*t);
-            flight.sceneAlpha = 1-smooth(0.50,1,t);
-            flight.feather = smooth(0.12,0.63,t);
-            flight.intensity = smooth(0,1,t);
-            flight.visibility = smooth(0,0.88,t);
-            flight.lumaCut = smooth(0.08,0.69,t);
-        } else if (flight.phase === "sprint") {
+        if (flight.phase === "pullback") {
+            const t = flight.time/pullbackSeconds, a = flight.source.anchor;
+            flight.pose = poseBetween(flight.from,home(),smooth(0,.38,t));
+            flight.sky = skyPose(a.dir,rollBetween(a.dir,a.photoUp,a.north,smooth(.12,.95,t)),
+                                 mix(photoSkyFov(flight.source,flight.from),wideFov,smooth(0,1,t)));
+            flight.skyMix = smooth(.04,.34,t);
+            flight.photoOpacity = 1;
+            flight.lines = smooth(.08,.82,t);
+            label(flight.source,.8*smooth(.08,.38,t));
+        } else if (flight.phase === "slew") {
             if (flight.assets) {
-                // Decoding and GPU uploads begin after the charge has finished.
                 const assets = flight.assets;
                 flight.assets = null;
                 loadTarget(gl,assets).then(state => { flight.ready = state; })
                                      .catch(error => { flight.error = error; });
             }
-            if (flight.ready && !flight.reveal) arrive(flight);
-            const t = flight.reveal ? (flight.time-flight.revealStart)/flight.revealDuration : 0;
-            flight.pose = flight.away;
-            if (flight.reveal) {
-                const far = flight.reveal.eye[2], near = flight.approach.eye[2];
-                flight.pose = {...flight.reveal,eye:[0,0,far*(near/far)**(t*t)]};
+            // Slow the last part of the same great circle while decoding.
+            // When loading finishes, resume from the current angular position.
+            const remaining = 1-flight.progress;
+            const duration = slewSeconds * (flight.ready ? 1 : Math.max(1,.16/Math.max(remaining,1e-6)));
+            flight.progress = Math.min(1,flight.progress + dt/duration);
+            const t = flight.progress;
+            if (t >= 1 && flight.ready) {
+                arrive(flight);
+                return warpFrame(0);
             }
-            flight.sceneAlpha = revealAlpha*smooth(0,0.58,t);
-            flight.feather = 1;
-            flight.intensity = flight.visibility = 1;
-            flight.lumaCut = flight.reveal ? 1 : 0;
+            flight.sky = flight.track(smooth(0,1,t),wideFov);
+            flight.pose = home();
+            flight.skyMix = flight.lines = 1;
+            flight.photoOpacity = 1-smooth(.02,.25,t);
+            label(t < .5 ? flight.source : flight.target,
+                  .8*((1-smooth(.16,.46,t))+smooth(.54,.86,t)));
+        } else if (flight.phase === "zoomin") {
+            const t = clamp(flight.time/zoomSeconds,0,1), b = flight.target.anchor;
+            if (t === 1) return settle(flight,flight.end);
+            flight.pose = poseBetween(home(),flight.end,smooth(.67,1,t));
+            flight.sky = skyPose(b.dir,rollBetween(b.dir,b.north,b.photoUp,smooth(.13,.96,t)),
+                                 mix(wideFov,photoSkyFov(flight.target,flight.end),smooth(0,1,t)));
+            flight.skyMix = 1-smooth(.76,1,t);
+            flight.lines = 1-smooth(.14,.83,t);
+            flight.photoOpacity = smooth(0,.32,t);
+            label(flight.target,.8*(1-smooth(.52,.97,t)));
         } else {
-            const t = clamp(flight.time/brakeSeconds,0,1);
-            const recovering = flight.phase === "recover";
-            const eased = smooth(0,1,t);
-            const approach = recovering ? eased : 1-(1-t)**flight.brakeEase;
-            flight.pose = poseBetween(flight.approach,flight.end,approach);
-            flight.pose.fov = mix(flight.approach.fov,flight.end.fov,eased);
-            flight.sceneAlpha = mix(recovering?flight.resumeAlpha:revealAlpha,1,smooth(0,0.95,t));
-            // Keep edge-clamped sky offscreen until the approach nearly fills the view.
-            flight.feather = (recovering?flight.resumeFeather:1)*(1-smooth(recovering?0:0.70,1,t));
-            flight.intensity = (recovering?flight.resumeIntensity:1)*(1-eased);
-            flight.visibility = (recovering?flight.resumeVisibility:1)*(1-smooth(0.22,1,t));
-            flight.lumaCut = (recovering?flight.resumeLumaCut:1)*(1-smooth(0.44,1,t));
-            if (t===1) {
-                camera = fit(flight.end);
-                finishWarp();
-                if (flight.focused && document.activeElement === document.body) {
-                    buttons.get(active.target.id).focus({preventScroll:true});
-                }
-                return null;
-            }
+            const t = smooth(0,1,flight.time/.95), start = flight.recovery;
+            if (t === 1) return settle(flight,flight.from);
+            flight.pose = poseBetween(start.pose,flight.from,t);
+            flight.sky = start.track(t,mix(start.fov,photoSkyFov(flight.source,flight.from),t));
+            flight.skyMix = start.skyMix*(1-smooth(.55,1,t));
+            flight.lines = start.lines*(1-t);
+            flight.photoOpacity = mix(start.photoOpacity,1,smooth(.15,.71,t));
+            label(flight.source,.65*flight.lines);
         }
-        flight.distance = (flight.distance + dt*cruiseSpeed*0.5*(previousIntensity+flight.intensity)) % corridorLength;
         return flight;
     }
     function frame(now) {
@@ -955,8 +1153,15 @@ async function start() {
             const dt=previous===null ? 0 : Math.max(0,(now-previous)/1000);
             previous=now;
             if (warp) {
-                const flight = warpFrame(dt);
-                gpu.draw(active,flight?fit(flight.pose):camera,flight);
+                const flight = warpFrame(Math.min(dt,.05));
+                if (flight?.skyMix > 0) {
+                    const pose = fit(flight.pose);
+                    const contain = Math.min(1,viewport/pose.frameAspect)/Math.tan(rad*pose.fov/2);
+                    pose.lens = mix(pose.lens,contain,smooth(.35,1,flight.skyMix));
+                    gpu.draw(active,pose,flight);
+                } else {
+                    gpu.draw(active,flight ? fit(flight.pose) : camera,null);
+                }
                 if (warp || auto) wake();
                 else previous=null;
                 return;

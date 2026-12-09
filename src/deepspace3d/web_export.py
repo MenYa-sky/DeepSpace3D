@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from .celestial_dome import SKY_FILES, export_celestial_dome
 from .contracts import default_camera_z
 from .hd_cloud import _OVERSCAN
 from .pipeline import (
@@ -244,9 +245,25 @@ def export_web_bundle(scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, o
                 sprite_count=layout["sprites"]["count"], point_star_count=layout["points"]["count"])
 
 
+def _sky_position(scene: PreparedVolumeScene, index: int) -> dict:
+    if scene.wcs_center_radec is None or scene.wcs_fov_deg is None or scene.sky_to_image is None:
+        # Give uncalibrated photos distinct anchors without labeling them as measured.
+        fov_x = math.degrees(2 * math.atan(scene.aspect * math.tan(math.radians(5))))
+        return dict(ra_deg=(23.5 + 137.507764 * index) % 360, dec_deg=25 * math.cos(index * 2),
+                    fov_deg=(fov_x, 10), sky_to_image=((-1, 0), (0, 1)), wcs_solver=None)
+    ra, dec = scene.wcs_center_radec
+    hours, minutes = divmod(round(ra * 4) % 1440, 60)
+    degrees, arcminutes = divmod(round(abs(dec) * 60), 60)
+    sign = "+" if dec >= 0 else "−"
+    return dict(ra_deg=ra % 360, dec_deg=dec, fov_deg=scene.wcs_fov_deg,
+                sky_to_image=scene.sky_to_image, wcs_solver=scene.wcs_solver,
+                coords_label=f"{hours:02d}h {minutes:02d}m {sign}{degrees:02d}° {arcminutes:02d}′")
+
+
 def export_web_gallery(targets: Sequence[GalleryTargetSpec], out_dir: str | Path,
-                       config: WebExportConfig | None = None, *, default_id: str | None = None) -> dict[str, object]:
-    """Publish HD cloud targets with one shared WebGL2 viewer."""
+                       config: WebExportConfig | None = None, *, default_id: str | None = None,
+                       sky_allow_network: bool = True) -> dict[str, object]:
+    """Publish HD cloud targets with one shared WebGL2 viewer and ICRS dome."""
     targets = tuple(targets)
     if not targets:
         raise ValueError("星空画廊至少需要一个目标")
@@ -255,7 +272,7 @@ def export_web_gallery(targets: Sequence[GalleryTargetSpec], out_dir: str | Path
     inputs = {path.resolve() for target in targets for path in target.scene._input_paths}
     descriptors = []
     ids = set()
-    for target in targets:
+    for index, target in enumerate(targets):
         folded_id = target.id.casefold()
         if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", target.id) or
                 re.fullmatch(r"con|prn|aux|nul|(?:com|lpt)[0-9]", folded_id) or folded_id in ids):
@@ -263,7 +280,8 @@ def export_web_gallery(targets: Sequence[GalleryTargetSpec], out_dir: str | Path
         if not target.name.strip():
             raise ValueError(f"画廊目标名称为空：{target.id}")
         ids.add(folded_id)
-        descriptor = dict(id=target.id, name=target.name, path=f"targets/{target.id}")
+        descriptor = dict(id=target.id, name=target.name, path=f"targets/{target.id}",
+                          **_sky_position(target.scene, index))
         if target.accent is not None:
             if len(target.accent) != 3 or any(not math.isfinite(v) or not 0 <= v <= 1 for v in target.accent):
                 raise ValueError(f"目标强调色必须包含 3 个 0 到 1 的分量：{target.id}")
@@ -279,8 +297,9 @@ def export_web_gallery(targets: Sequence[GalleryTargetSpec], out_dir: str | Path
         for target in targets:
             _check_scene(target.scene, path.resolve())
     files = [folder / name for folder in folders for name in _GALLERY_DATA]
+    files.extend(Path("sky") / name for name in SKY_FILES)
     files.extend((*_VIEWER_FILES, _PREVIEW, "gallery.json"))
-    for folder in (out, out / "targets", *(out / folder for folder in folders)):
+    for folder in (out, out / "sky", out / "targets", *(out / folder for folder in folders)):
         _check_destination(folder, inputs, directory=True)
     for name in files:
         _check_destination(out / name, inputs, directory=False)
@@ -293,12 +312,13 @@ def export_web_gallery(targets: Sequence[GalleryTargetSpec], out_dir: str | Path
             destination.mkdir(parents=True)
             _write_scene(target.scene, target.camera, destination, cfg, lambda *_: None, gallery=True)
             sizes[target.id] = sum((destination / name).stat().st_size for name in _GALLERY_DATA)
+        sky = export_celestial_dome(stage / "sky", allow_network=sky_allow_network)
         _copy_viewer(stage)
         (stage / _PREVIEW).write_bytes(_PREVIEW_CMD.replace("\n", "\r\n").encode("ascii"))
-        _write_json(stage / "gallery.json", dict(version=1, default=default_id, targets=descriptors))
+        _write_json(stage / "gallery.json", dict(version=1, default=default_id, sky="sky", targets=descriptors))
         total = sum((stage / name).stat().st_size for name in files)
         with ExitStack() as rollback:
-            for folder in (out / "targets", *(out / folder for folder in folders)):
+            for folder in (out / "sky", out / "targets", *(out / folder for folder in folders)):
                 _check_destination(folder, inputs, directory=True)
                 if not folder.exists():
                     folder.mkdir()
@@ -306,4 +326,4 @@ def export_web_gallery(targets: Sequence[GalleryTargetSpec], out_dir: str | Path
             _publish(stage, out, files, inputs)
             rollback.pop_all()
     return dict(bundle_dir=str(out), index_html=str(out / "index.html"), total_bytes=total,
-                file_count=len(files), target_bytes=sizes)
+                file_count=len(files), target_bytes=sizes, sky=sky)

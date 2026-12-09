@@ -31,6 +31,10 @@
       border-color: var(--target-accent, #b7d4f6); color: #fff; background: #182334 }
     body[data-warp] #hud, body[data-warp] #toggle { visibility: hidden }
     body[data-warp] canvas { cursor: default }
+    #sky-caption { position: absolute; top: 64%; left: 50%; margin: 0; max-width: 90vw;
+      transform: translateX(-50%); pointer-events: none; white-space: nowrap;
+      color: #c4d4e2; font: 11px/1.4 system-ui, sans-serif;
+      letter-spacing: .08em; text-shadow: 0 1px 6px #000, 0 0 2px #000 }
     input { accent-color: #b8e3e3; vertical-align: middle }
     p { margin: 8px 0 0; color: #d7dedf; font-size: 12px }
     #toggle { position: absolute; top: max(12px, env(safe-area-inset-top)); right: max(12px, env(safe-area-inset-right)) }
@@ -41,6 +45,7 @@
 </head>
 <body>
   <canvas id="sky" tabindex="0" aria-label="深空三维场景"></canvas>
+  <p id="sky-caption" hidden></p>
   <div id="notice" role="status">正在载入星云…</div>
   <section id="hud">
     <h1 id="name"></h1>
