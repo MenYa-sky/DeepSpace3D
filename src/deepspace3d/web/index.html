@@ -31,10 +31,11 @@
       border-color: var(--target-accent, #b7d4f6); color: #fff; background: #182334 }
     body[data-warp] #hud, body[data-warp] #toggle { visibility: hidden }
     body[data-warp] canvas { cursor: default }
-    #sky-caption { position: absolute; top: 64%; left: 50%; margin: 0; max-width: 90vw;
-      transform: translateX(-50%); pointer-events: none; white-space: nowrap;
-      color: #c4d4e2; font: 11px/1.4 system-ui, sans-serif;
-      letter-spacing: .08em; text-shadow: 0 1px 6px #000, 0 0 2px #000 }
+    #sky-caption { position: absolute; top: 64%; left: 50%; margin: 0; width: max-content; max-width: 90vw;
+      display: grid; transform: translateX(-50%); pointer-events: none; text-align: center;
+      color: #e3eef9; font: 500 clamp(12px, 1.4vw, 16px)/1.45 system-ui, sans-serif;
+      letter-spacing: .06em; text-shadow: 0 1px 2px #000, 0 2px 7px #000, 0 0 12px #000 }
+    #sky-caption > span { grid-area: 1 / 1 }
     input { accent-color: #b8e3e3; vertical-align: middle }
     p { margin: 8px 0 0; color: #d7dedf; font-size: 12px }
     #toggle { position: absolute; top: max(12px, env(safe-area-inset-top)); right: max(12px, env(safe-area-inset-right)) }

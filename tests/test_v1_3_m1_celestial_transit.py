@@ -152,15 +152,20 @@ window.fetch = async (url,options) => {
     }
     return realFetch(url,options);
 };
-let hitch = false, offset = 0, geometry, pixels, skyDraw, lastSky, idlePixels, markerCount, pointCount;
+let hitch = false, offset = 0, clock = 0, previous, geometry, pixels, skyDraw, idlePixels, markerCount, pointCount;
+let arcPixels, halo;
 const samples = {pullback:[],slew:[],zoomin:[],recover:[]};
+const arcSamples = [];
 const raf = requestAnimationFrame.bind(window);
 window.requestAnimationFrame = callback => raf(now => {
     if (hitch) {
         offset += 2500;
         hitch = false;
     }
-    callback(now+offset);
+    now += offset;
+    clock += Math.min((now-(previous ?? now))/1000,.05);
+    previous = now;
+    callback(now);
 });
 let sawLines = false;
 const draw = proto.drawArrays, upload = proto.texImage2D;
@@ -200,14 +205,17 @@ proto.drawArrays = function(...args) {
     const current = this.getParameter(this.CURRENT_PROGRAM);
     const location = name => this.getUniformLocation(current,name);
     const read = name => this.getUniform(current,location(name));
-    if (args[0] === this.POINTS && location('markerAlpha')) markerCount = args[2];
+    if (args[0] === this.POINTS && location('markerAlpha')) {
+        markerCount = args[2];
+        if (phase() === 'slew') halo = Math.max(halo ?? 0,read('haloAlpha'));
+    }
     if (args[0] === this.POINTS && location('pixelRatio') && !location('markerAlpha')) pointCount = args[2];
     if (args[0] === this.LINES && args[2] > 100) sawLines = true;
     if (location('milkyWay')) {
-        lastSky = [2*Math.atan(1/read('skyLens')[1])*180/Math.PI,...lastAxes.slice(6)];
-        samples[phase()].push(lastSky);
-        skyDraw = performance.now();
-        if (!pixels && phase() === 'slew' && samples.slew.length > 18) {
+        const fov = 2*Math.atan(1/read('skyLens')[1])*180/Math.PI;
+        samples[phase()].push([clock,fov,...lastAxes.slice(6)]);
+        skyDraw = clock;
+        if (!pixels && phase() === 'slew' && fov > 65) {
             const rgba = readPixels(this);
             pixels = {black:0,band:0};
             for (let i=0;i<rgba.length;i+=4) {
@@ -218,8 +226,33 @@ proto.drawArrays = function(...args) {
     }
     if (!phase()) idlePixels = readPixels(this);
 };
+const drawInstanced = proto.drawArraysInstanced;
+proto.drawArraysInstanced = function(...args) {
+    const current = this.getParameter(this.CURRENT_PROGRAM);
+    const location = name => this.getUniformLocation(current,name);
+    const read = name => this.getUniform(current,location(name));
+    if (!location('arcDraw')) return drawInstanced.apply(this,args);
+    const pulse = read('arcPulse'), reveal = read('arcDraw');
+    arcSamples.push([phase(),clock,reveal,pulse]);
+    const before = !arcPixels && phase() === 'slew' && pulse >= .50 && pulse <= .54 && readPixels(this);
+    drawInstanced.apply(this,args);
+    const err = this.getError();
+    if (err) errors.push('WebGL arc '+err);
+    if (!before) return;
+    const after = readPixels(this), bright = [];
+    for (let i=0;i<after.length;i+=4) {
+        if (after[i+1]-before[i+1] > 60 && after[i+2]-before[i+2] > 60) {
+            const pixel = i/4;
+            bright.push([pixel%360+.5,Math.floor(pixel/360)+.5,after[i],after[i+2]]);
+        }
+    }
+    const caption = get('sky-caption');
+    arcPixels = {bright,axes:lastAxes,lens:Array.from(read('skyLens')),mode:args[0],vertices:args[2],
+                 captionOpacity:Number(getComputedStyle(caption).opacity),
+                 layers:[...caption.children].map(el => Number(getComputedStyle(el).opacity))};
+};
 async function until(test,description) {
-    const deadline = performance.now()+14000;
+    const deadline = performance.now()+18000;
     while (performance.now() < deadline) {
         if (test()) return;
         await sleep(20);
@@ -239,13 +272,14 @@ addEventListener('DOMContentLoaded',async () => {
         hitch = true;
         await until(() => !hitch,'injected hitch');
         const stayedInPullback = phase()==='pullback';
-        await until(() => phase()==='slew' && release,'wide slew');
-        const entered = performance.now();
-        await sleep(1900);
-        const extended = phase()==='slew' && name().startsWith('乙') && skyDraw > entered+1550;
+        await until(() => phase()==='slew' && release && arcSamples.at(-1)?.[3] > .86,'wide slew');
+        const entered = skyDraw, progress = arcSamples.at(-1)[3];
+        await until(() => skyDraw > entered+1,'slow load keeps animating');
+        const extended = phase()==='slew' && name().startsWith('乙') && arcSamples.at(-1)[3] > progress;
         release();
         await until(() => !phase() && name().startsWith('甲'),'delayed arrival');
         const first = Object.fromEntries(Object.entries(samples).map(([name,rows]) => [name,[...rows]]));
+        const firstArc = arcSamples.splice(0);
         const captionCleared = get('sky-caption').hidden && !get('sky-caption').textContent;
         const swapped = snapshot()===baseline;
         warp('../outside');
@@ -258,12 +292,14 @@ addEventListener('DOMContentLoaded',async () => {
         warp('c');
         await until(() => !phase() && name().startsWith('丙'),'retry');
         const retried = snapshot()===baseline;
+        arcSamples.length = 0;
         warp('b');
         await until(() => !phase() && name().startsWith('乙'),'return to initial target');
         const idleExact = original.every((n,i) => n===idlePixels[i]);
         await send({errors,geometry,extended,captionCleared,ignoresInvalid,stayedInPullback,recovered,retried,
                     swapped,idleExact,reclaimed:snapshot()===baseline,samples:first,pixels,markerCount,
-                    pointCount,sawLines,requests:[...requestPhases],uploads:[...uploadPhases]});
+                    pointCount,sawLines,arcPixels,halo,firstArc,longArc:arcSamples,
+                    requests:[...requestPhases],uploads:[...uploadPhases]});
     } catch (error) { await send({error:error.message,errors}); }
 });
 </script>
@@ -314,7 +350,7 @@ def test_chromium_slew_progress_stable_idle_and_recovery(targets, tmp_path):
                 f"http://127.0.0.1:{server.server_port}/?target=b"]
         with subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
             try:
-                result = results.get(timeout=65)
+                result = results.get(timeout=95)
             except Empty:
                 pytest.fail(f"Browser did not finish the WebGL2 probe (exit code {process.poll()})")
             finally:
@@ -330,15 +366,61 @@ def test_chromium_slew_progress_stable_idle_and_recovery(targets, tmp_path):
     assert result["pointCount"] == stats["sky"]["star_count"]
     assert result["pixels"]["black"] > 10_000 and result["pixels"]["band"] > 200
     pull, slew, zoom = (np.asarray(result["samples"][phase]) for phase in ("pullback", "slew", "zoomin"))
-    assert pull[0, 0] < 18 and pull[-1, 0] > 57
-    assert np.all(np.diff(pull[:, 0]) >= 0)
-    np.testing.assert_allclose(slew[:, 0], 58, atol=1e-4)
-    assert zoom[0, 0] == pytest.approx(58) and zoom[-1, 0] < 2.6
-    assert np.all(np.diff(zoom[:, 0]) <= 0)
+    pull_elapsed = pull[:, 0] - slew[0, 0] + 1.8
+    zoom_elapsed = zoom[:, 0] - zoom[0, 0] - .25
+    # Probe the actual lens uniforms at the midpoint of each active zoom.
+    for elapsed, fov, wide_first in ((pull_elapsed, pull[:, 1], False), (zoom_elapsed, zoom[:, 1], True)):
+        start, end = fov[0], fov[-1]
+        if wide_first:
+            assert start == pytest.approx(58) and end < 2.6
+            np.testing.assert_allclose(fov[elapsed <= 0], 58, atol=1e-4)
+            assert np.all(np.diff(fov) <= 0)
+        else:
+            assert start < 2.6 and end > 57
+            assert np.all(np.diff(fov) >= 0)
+        assert np.interp(.9, elapsed, fov) == pytest.approx(np.sqrt(start * end), rel=.12)
+
     a, b = icrs_vectors(315, 44.6), icrs_vectors(23.47, 30.68)
-    np.testing.assert_allclose(pull[:, 1:], np.tile(a, (len(pull), 1)), atol=1e-6)
-    np.testing.assert_allclose(zoom[:, 1:], np.tile(b, (len(zoom), 1)), atol=1e-6)
-    np.testing.assert_allclose(slew[:, 1:] @ np.cross(a, b), 0, atol=1e-6)
-    along_arc = np.arctan2(np.linalg.norm(np.cross(slew[:, 1:], a), axis=1), slew[:, 1:] @ a)
+    np.testing.assert_allclose(pull[:, 2:], np.tile(a, (len(pull), 1)), atol=1e-6)
+    np.testing.assert_allclose(zoom[:, 2:], np.tile(b, (len(zoom), 1)), atol=1e-6)
+    np.testing.assert_allclose(slew[:, 2:] @ np.cross(a, b), 0, atol=1e-6)
+    along_arc = np.arctan2(np.linalg.norm(np.cross(slew[:, 2:], a), axis=1), slew[:, 2:] @ a)
     assert np.min(np.diff(along_arc)) >= -1e-6
-    assert along_arc[0] < .03 and np.linalg.norm(slew[-1, 1:]-b) < .025
+    assert along_arc[0] < .03 and np.linalg.norm(slew[-1, 2:]-b) < .025
+
+    def arc_slew(rows):
+        return np.array([[time, reveal, progress] for phase, time, reveal, progress in rows if phase == "slew"])
+
+    route, long_route = (arc_slew(result[key]) for key in ("firstArc", "longArc"))
+    time, reveal, progress = route.T
+    np.testing.assert_array_equal(slew[:, 0], time)
+    np.testing.assert_allclose(slew[:, 1], 58 + 40 * progress * (1 - progress), atol=1e-4)
+    assert slew[:, 1].max() > 67.9
+    assert all(draw == 0 for phase, _, draw, _ in result["firstArc"] if phase == "pullback")
+    assert reveal[0] < .03 and np.any((reveal > .1) & (reveal < .9))
+    assert np.all(np.diff(reveal) >= 0) and .49 < time[np.argmax(reveal == 1)] - time[0] < .61
+
+    def measured_duration(samples):
+        # Tracking progress stays linear here even when slow target loading extends the tail.
+        time, _, progress = samples.T
+        middle = (progress > .2) & (progress < .75)
+        return np.polyfit(progress[middle], time[middle], 1)[0]
+
+    angle_deg = np.degrees(np.arctan2(np.linalg.norm(np.cross(a, b)), a @ b))
+    assert measured_duration(route) == pytest.approx(2.1 + angle_deg / 55 * 1.1, abs=.005)
+    assert measured_duration(long_route) == pytest.approx(3.6, abs=.005)
+    assert result["halo"] > .8
+    arc = result["arcPixels"]
+    assert (arc["mode"], arc["vertices"]) == (5, 4)  # GL_TRIANGLE_STRIP
+    assert arc["captionOpacity"] == pytest.approx(.92)
+    assert min(arc["layers"]) > .1
+    bright = np.asarray(arc["bright"])
+    assert len(bright) > 100
+    assert np.count_nonzero(bright[:, 2] > .9 * bright[:, 3]) > 5  # warm pulse
+    assert np.count_nonzero(bright[:, 2] < .8 * bright[:, 3]) > 40  # cool dashes
+    view = np.array([a, b]) @ np.asarray(arc["axes"]).reshape(3, 3).T
+    start, end = (view[:, :2] / view[:, 2:] * arc["lens"] + 1) * [180, 120]
+    along = (end - start) / np.linalg.norm(end - start)
+    distances = np.abs((bright[:, :2] - start) @ [-along[1], along[0]])
+    assert distances.max() < 1.6
+    assert np.count_nonzero(distances > .65) > 15  # the bright ribbon spans more than a hairline

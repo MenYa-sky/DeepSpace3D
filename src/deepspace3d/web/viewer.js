@@ -282,22 +282,76 @@ uniform vec4 tint;
 out vec4 color;
 void main() { color = tint; }
 `;
+const skyArcVS = skyCameraGLSL + `
+layout(location=0) in vec3 startDir;
+layout(location=1) in vec3 endDir;
+layout(location=2) in vec2 routeRange;
+uniform vec2 screenSize;
+uniform float arcDraw;
+out vec2 dashPosition;
+flat out float dashLength, routePosition;
+void main() {
+    gl_Position = vec4(2,2,0,1);
+    if (arcDraw <= routeRange.x) return;
+    float reveal = min(1.0,(arcDraw-routeRange.x)/(routeRange.y-routeRange.x));
+    vec3 a = startDir * skyAxes;
+    vec3 b = mix(startDir,endDir,reveal) * skyAxes;
+    const float nearZ = .05;
+    if (max(a.z,b.z) <= nearZ) return;
+    // Clip in camera space before dividing by depth, including dashes crossing the horizon.
+    if (a.z < nearZ) a = mix(a,b,(nearZ-a.z)/(b.z-a.z));
+    if (b.z < nearZ) b = mix(b,a,(nearZ-b.z)/(a.z-b.z));
+    vec2 scale = .5*screenSize*skyLens;
+    vec2 start = a.xy/a.z*scale;
+    vec2 delta = b.xy/b.z*scale-start;
+    dashLength = length(delta);
+    if (dashLength < .01) return;
+    vec2 along = delta/dashLength;
+    vec2 across = vec2(-along.y,along.x);
+    // Extend the quad around the two-pixel stroke for rounded caps and feathering.
+    vec2 corner = vec2(gl_VertexID & 1,gl_VertexID >> 1);
+    dashPosition = vec2(mix(-2.0,dashLength+2.0,corner.x),mix(-2.0,2.0,corner.y));
+    routePosition = mix(routeRange.x,routeRange.y,.5*reveal);
+    gl_Position = vec4(2.0*(start + along*dashPosition.x + across*dashPosition.y)/screenSize,0,1);
+}
+`;
+const skyArcFS = `
+uniform float arcAlpha, arcPulse;
+in vec2 dashPosition;
+flat in float dashLength, routePosition;
+out vec4 color;
+void main() {
+    vec2 edge = vec2(dashPosition.x-clamp(dashPosition.x,0.0,dashLength),dashPosition.y);
+    float distance = length(edge);
+    float coverage = 1.0-smoothstep(.65,1.55,distance);
+    float pulse = 1.0-smoothstep(.015,.09,abs(routePosition-arcPulse));
+    vec3 tint = mix(vec3(148,224,245)/255.0,vec3(1.0,.93,.78),.76*pulse);
+    color = vec4(tint,arcAlpha*mix(.68,.76,pulse)*coverage);
+}
+`;
 const skyMarkerVS = skyVS + `
 uniform float pixelRatio;
+uniform ivec2 endpoints;
+flat out float endpoint;
 void main() {
     gl_Position = projectSky();
-    gl_PointSize = 19.0*pixelRatio;
+    endpoint = float(gl_VertexID == endpoints.x || gl_VertexID == endpoints.y);
+    gl_PointSize = mix(19.0,31.0,endpoint)*pixelRatio;
 }
 `;
 const skyMarkerFS = `
-uniform float markerAlpha;
+uniform float markerAlpha, haloAlpha;
+flat in float endpoint;
 out vec4 color;
 void main() {
     vec2 p = abs(2.0*gl_PointCoord-1.0);
+    float outer = abs(length(p)-.69);
+    p *= mix(1.0,31.0/19.0,endpoint);
     float diamond = p.x+p.y;
     float ring = 1.0-smoothstep(.045,.14,abs(diamond-.34));
     float glow = exp(-6.0*dot(p,p))*(1.0-smoothstep(.5,1.0,diamond));
-    color = vec4(.67,.85,.94,markerAlpha*(.69*ring+.24*glow));
+    float halo = .76*(1.0-smoothstep(.025,.09,outer))+.14*(1.0-smoothstep(.05,.24,outer));
+    color = vec4(.67,.89,.96,markerAlpha*(.69*ring+.24*glow)+endpoint*haloAlpha*halo);
 }
 `;
 const skyPhotoFS = skyCameraGLSL + `
@@ -527,6 +581,7 @@ function celestialRenderer(gl, targets) {
     const milkyWayProg = program(gl,screenVS,milkyWayFS);
     const skyStarsProg = program(gl,skyStarsVS,skyStarsFS);
     const skyLinesProg = program(gl,skyLinesVS,skyLinesFS);
+    const skyArcProg = program(gl,skyArcVS,skyArcFS);
     const skyMarkerProg = program(gl,skyMarkerVS,skyMarkerFS);
     const skyPhotoProg = program(gl,screenVS,skyPhotoFS);
     const bandTexture = texture(gl,9,gl.LINEAR);
@@ -556,7 +611,14 @@ function celestialRenderer(gl, targets) {
         gl.bindVertexArray(null);
         return result;
     }
-    const figures = lines(), arc = lines(), markers = lines();
+    const figures = lines(), markers = lines(), arc = mesh();
+    for (const [index,size,offset] of [[0,3,0],[1,3,12],[2,2,24]]) {
+        gl.enableVertexAttribArray(index);
+        gl.vertexAttribPointer(index,size,gl.FLOAT,false,32,offset);
+        gl.vertexAttribDivisor(index,1);
+    }
+    gl.bindVertexArray(null);
+    const markerIndices = new Map(targets.map((target,i) => [target,i]));
     function update(mesh, vertices, stride=3) {
         gl.bindBuffer(gl.ARRAY_BUFFER,mesh.buffer);
         gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
@@ -585,11 +647,12 @@ function celestialRenderer(gl, targets) {
         } finally { bitmap.close(); }
     }
     function setArc(path) {
-        const vertices = [], count = Math.max(1,Math.ceil(path.angle/(.9*rad)));
+        const vertices = [], count = Math.ceil(path.angle/(1.7*rad));
         for (let i=0; i<count; i++) {
-            vertices.push(...path.at((i+.1)/count),...path.at((i+.38)/count));
+            const start = (i+.14)/count, end = (i+.66)/count;
+            vertices.push(...path.at(start),...path.at(end),start,end);
         }
-        update(arc,new Float32Array(vertices));
+        update(arc,new Float32Array(vertices),8);
     }
     function use({handle,u}, flight, viewport) {
         gl.useProgram(handle);
@@ -617,19 +680,13 @@ function celestialRenderer(gl, targets) {
         gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
         if (flight.lines > 0) {
             const u = use(skyLinesProg,flight,camera.viewport);
-            for (const [batch,opacity] of [[figures,.28],[arc,.35]]) {
-                gl.uniform4f(u.tint,.604,.831,.910,opacity*flight.lines/4);
-                gl.bindVertexArray(batch.vao);
-                // Average four subpixel samples to keep one-pixel strokes soft.
-                for (const x of [-.5,.5]) for (const y of [-.5,.5]) {
-                    gl.uniform2f(u.shift,x/canvas.width,y/canvas.height);
-                    gl.drawArrays(gl.LINES,0,batch.count);
-                }
+            gl.uniform4f(u.tint,.604,.831,.910,.28*flight.lines/4);
+            gl.bindVertexArray(figures.vao);
+            // Average four subpixel samples to keep one-pixel constellation strokes soft.
+            for (const x of [-.5,.5]) for (const y of [-.5,.5]) {
+                gl.uniform2f(u.shift,x/canvas.width,y/canvas.height);
+                gl.drawArrays(gl.LINES,0,figures.count);
             }
-            const marker = use(skyMarkerProg,flight,camera.viewport);
-            gl.uniform1f(marker.markerAlpha,.62*flight.lines);
-            gl.bindVertexArray(markers.vao);
-            gl.drawArrays(gl.POINTS,0,markers.count);
         }
         if (flight.photoOpacity > 0 || flight.skyMix < 1) {
             gl.bindVertexArray(null);
@@ -644,6 +701,23 @@ function celestialRenderer(gl, targets) {
             gl.uniform1f(u.skyMix,flight.skyMix);
             gl.uniform1f(u.photoOpacity,flight.photoOpacity);
             gl.drawArrays(gl.TRIANGLES,0,3);
+        }
+        if (flight.lines > 0) {
+            gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+            const route = use(skyArcProg,flight,camera.viewport);
+            gl.uniform2f(route.screenSize,Math.max(1,canvas.clientWidth),Math.max(1,canvas.clientHeight));
+            gl.uniform1f(route.arcDraw,flight.arcDraw);
+            gl.uniform1f(route.arcAlpha,flight.lines);
+            gl.uniform1f(route.arcPulse,flight.progress);
+            gl.bindVertexArray(arc.vao);
+            gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,arc.count);
+
+            const marker = use(skyMarkerProg,flight,camera.viewport);
+            gl.uniform2i(marker.endpoints,markerIndices.get(flight.source),markerIndices.get(flight.target));
+            gl.uniform1f(marker.markerAlpha,.62*flight.lines);
+            gl.uniform1f(marker.haloAlpha,.86*flight.lines*smooth(18,52,flight.sky.fov));
+            gl.bindVertexArray(markers.vao);
+            gl.drawArrays(gl.POINTS,0,markers.count);
         }
         gl.disable(gl.BLEND);
     }
@@ -843,7 +917,8 @@ async function discoverGallery() {
     return gallery;
 }
 
-const pullbackSeconds = 1.25, slewSeconds = 1.55, zoomSeconds = 1.30, wideFov = 58;
+const pullbackSeconds = 1.80, arcDrawSeconds = .55, arrivalSeconds = .25, zoomSeconds = 1.80;
+const wideFov = 58;
 const cross = (a,b) => [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
 const unit = vector => {
     const length = Math.hypot(...vector);
@@ -908,6 +983,9 @@ function smooth(start,end,value) {
     const t = clamp((value-start)/(end-start),0,1);
     return t*t*(3-2*t);
 }
+function zoomFov(from,to,t) {
+    return Math.exp(mix(Math.log(from),Math.log(to),smooth(0,1,t)));
+}
 
 function poseBetween(a,b,t) {
     const angle = (x,y) => x + t*Math.atan2(Math.sin(y-x),Math.cos(y-x));
@@ -937,6 +1015,7 @@ async function start() {
     let warp = null, preferTour = true;
     const keys = new Set(), pointers = new Map();
     const destinationBar = $("destinations"), buttons = new Map(), caption = $("sky-caption");
+    const captionSource = document.createElement("span"), captionTarget = document.createElement("span");
     if (gallery) {
         for (const target of targets.values()) {
             const button = document.createElement("button");
@@ -1023,10 +1102,14 @@ async function start() {
         const path = greatCircle(a.dir,b.dir);
         const flight = {
             from,source,target,track:skyTrack(path,a.north,b.north),
+            slewDuration:clamp(2.1+(path.angle/rad/55)*1.1,2.3,3.6),arcDraw:0,
             focused:destinationBar.contains(document.activeElement),progress:0,photo:source
         };
         warp = flight;
         celestial.setArc(path);
+        captionSource.textContent = captionTitle(source);
+        captionTarget.textContent = captionTitle(target);
+        caption.append(captionSource,captionTarget);
         clearInput();
         clearTimeout(noticeTimer);
         $("notice").hidden = true;
@@ -1051,12 +1134,20 @@ async function start() {
         updateMode();
         warpPhase(flight,"zoomin");
     }
-    function label(target,opacity) {
+    function captionTitle(target) {
+        return target.coords_label ? target.name+" · "+target.coords_label : target.name;
+    }
+    function label(opacity,blend=0) {
         caption.hidden = opacity <= 0;
         if (caption.hidden) return;
-        const title = target.coords_label ? target.name+" · "+target.coords_label : target.name;
-        if (caption.textContent !== title) caption.textContent = title;
         caption.style.opacity = opacity;
+        captionSource.hidden = blend === 1;
+        captionTarget.hidden = blend === 0;
+        captionSource.style.opacity = 1-blend;
+        captionTarget.style.opacity = blend;
+        // Offset the two captions while both are visible so the letterforms stay distinct.
+        captionSource.style.translate = `0 ${-1.5*blend}em`;
+        captionTarget.style.translate = `0 ${1.5*(1-blend)}em`;
     }
     function photoSkyFov(target,pose) {
         const lensRatio = fit({...pose}).lens/scene.home_z;
@@ -1094,11 +1185,11 @@ async function start() {
             const t = flight.time/pullbackSeconds, a = flight.source.anchor;
             flight.pose = poseBetween(flight.from,home(),smooth(0,.38,t));
             flight.sky = skyPose(a.dir,rollBetween(a.dir,a.photoUp,a.north,smooth(.12,.95,t)),
-                                 mix(photoSkyFov(flight.source,flight.from),wideFov,smooth(0,1,t)));
+                                 zoomFov(photoSkyFov(flight.source,flight.from),wideFov,t));
             flight.skyMix = smooth(.04,.34,t);
             flight.photoOpacity = 1;
             flight.lines = smooth(.08,.82,t);
-            label(flight.source,.8*smooth(.08,.38,t));
+            label(.92*smooth(0,.12,t));
         } else if (flight.phase === "slew") {
             if (flight.assets) {
                 const assets = flight.assets;
@@ -1109,29 +1200,29 @@ async function start() {
             // Slow the last part of the same great circle while decoding.
             // When loading finishes, resume from the current angular position.
             const remaining = 1-flight.progress;
-            const duration = slewSeconds * (flight.ready ? 1 : Math.max(1,.16/Math.max(remaining,1e-6)));
-            flight.progress = Math.min(1,flight.progress + dt/duration);
+            const duration = flight.slewDuration * (flight.ready ? 1 : Math.max(1,.16/Math.max(remaining,1e-6)));
+            flight.progress = Math.min(1,flight.progress + Math.min(dt,flight.time)/duration);
             const t = flight.progress;
             if (t >= 1 && flight.ready) {
                 arrive(flight);
                 return warpFrame(0);
             }
-            flight.sky = flight.track(smooth(0,1,t),wideFov);
+            flight.sky = flight.track(smooth(0,1,t),wideFov+40*t*(1-t));
             flight.pose = home();
             flight.skyMix = flight.lines = 1;
+            flight.arcDraw = smooth(0,arcDrawSeconds,flight.time);
             flight.photoOpacity = 1-smooth(.02,.25,t);
-            label(t < .5 ? flight.source : flight.target,
-                  .8*((1-smooth(.16,.46,t))+smooth(.54,.86,t)));
+            label(.92,smooth(.42,.58,t));
         } else if (flight.phase === "zoomin") {
-            const t = clamp(flight.time/zoomSeconds,0,1), b = flight.target.anchor;
+            const t = clamp((flight.time-arrivalSeconds)/zoomSeconds,0,1), b = flight.target.anchor;
             if (t === 1) return settle(flight,flight.end);
             flight.pose = poseBetween(home(),flight.end,smooth(.67,1,t));
             flight.sky = skyPose(b.dir,rollBetween(b.dir,b.north,b.photoUp,smooth(.13,.96,t)),
-                                 mix(wideFov,photoSkyFov(flight.target,flight.end),smooth(0,1,t)));
+                                 zoomFov(wideFov,photoSkyFov(flight.target,flight.end),t));
             flight.skyMix = 1-smooth(.76,1,t);
             flight.lines = 1-smooth(.14,.83,t);
             flight.photoOpacity = smooth(0,.32,t);
-            label(flight.target,.8*(1-smooth(.52,.97,t)));
+            label(.92*(1-smooth(.14,1,t)),1);
         } else {
             const t = smooth(0,1,flight.time/.95), start = flight.recovery;
             if (t === 1) return settle(flight,flight.from);
@@ -1140,7 +1231,7 @@ async function start() {
             flight.skyMix = start.skyMix*(1-smooth(.55,1,t));
             flight.lines = start.lines*(1-t);
             flight.photoOpacity = mix(start.photoOpacity,1,smooth(.15,.71,t));
-            label(flight.source,.65*flight.lines);
+            label(.92*flight.lines);
         }
         return flight;
     }
