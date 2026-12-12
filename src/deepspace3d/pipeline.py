@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import CancelledError, Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
-import json
 import logging
 import math
 import os
 from pathlib import Path
+import stat
+from tempfile import NamedTemporaryFile
 import threading
 import time
 
@@ -32,6 +33,7 @@ from .camera_paths import (
     build_isolated_orbit_path,
     build_nebula_canyon_path,
     build_starship_voyage_path,
+    default_starship_orbit_deg,
     estimate_luminous_focus,
     estimate_salient_focus,
     estimate_secondary_focus,
@@ -46,6 +48,7 @@ from .io_loader import _find_layer, load_image_rgb_float32
 from .multiplane_nebula import MultiplaneNebulaCloud, build_multiplane_nebula, is_widefield_nebula
 from .nebula_depth import LocalEdit, NebulaDepthConfig
 from .presets import TARGET_PROFILES, TARGET_TYPES, PostProcessConfig, _project_focus_uv, apply_post_process, detect_target_type
+from .project_io import atomic_write_json
 from .gaussian_cloud import GaussianNebulaCloud
 from .renderers.wgpu_gaussian_renderer import GaussianRenderConfig, WgpuGaussianRenderer
 from .renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
@@ -174,6 +177,9 @@ class PreparedVolumeScene:
     widefield_catalog_count: int = 0
     photo_star_count: int = 0
     local_edits: tuple[LocalEdit, ...] = ()
+    # Re-anchor from the measured positions on each edit. Reusing already
+    # compressed foreground depths would accumulate drift across undo/redo.
+    _reflection_source: tuple[StarField, StarSpriteAtlas] | None = field(default=None, repr=False, compare=False)
     _starship_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     _starship_cached: PreparedVolumeScene | None = field(default=None, init=False, repr=False, compare=False)
     _starship_preview_cached: tuple[int, PreparedVolumeScene] | None = field(
@@ -214,7 +220,8 @@ class PreparedVolumeScene:
         rgb, star_xy = self.starless_working, self.star_peak_xy
         if self._widefield_starship:
             volume = build_multiplane_nebula(rgb, star_xy=star_xy, fov_y_deg=fov, max_edge=working_edge or 2400,
-                                             seed=self.stars.seed)
+                                             seed=self.stars.seed,
+                                             source_cloud=self.volume if isinstance(self.volume, HdNebulaCloud) else None)
         else:
             depth_range = max(depth.depth_range, hd.depth_range, 1.05 if galaxy else 1.18)
             depth = replace(depth, depth_range=depth_range, cavity_mode=depth.cavity_mode or target == "emission",
@@ -460,6 +467,15 @@ def _reflection_star_depths(cloud: HdNebulaCloud, stars: StarField, xy: np.ndarr
     return replace(stars, positions=positions, radii=stars.radii * ratio)
 
 
+def _anchor_reflection_stars(
+    cloud: HdNebulaCloud, xy: np.ndarray, source: StarField, sprites: StarSpriteAtlas,
+) -> tuple[StarField, StarSpriteAtlas]:
+    stars = _reflection_star_depths(cloud, source, xy)
+    ids = sprites.star_indices
+    scale = stars.radii[ids] / source.radii[ids]
+    return stars, replace(sprites, positions=stars.positions[ids], half_sizes=sprites.half_sizes * scale)
+
+
 def _lift_star_layers(layers: SeparatedScene, photo: np.ndarray) -> SeparatedScene:
     """Transfer the measured PSFs onto the finer grid, keeping native cloud detail outside them."""
     h, w = photo.shape[:2]
@@ -528,11 +544,9 @@ def _reconstruct_hd_cloud(
         starless, star_xy=layers.peak_xy, config=config, depth_config=depth_config, local_edits=local_edits,
         depth_input=depth_input, thickness_input=thickness_input,
     )
-    if depth_preset == "reflection":
-        stars = _reflection_star_depths(cloud, stars, layers.peak_xy)
-        ids = sprites.star_indices
-        sprites = replace(sprites, positions=stars.positions[ids],
-                          half_sizes=sprites.half_sizes * (stars.radii[ids] / layers.stars.radii[ids]))
+    reflection_source = (stars, sprites) if depth_preset == "reflection" else None
+    if reflection_source is not None:
+        stars, sprites = _anchor_reflection_stars(cloud, layers.peak_xy, *reflection_source)
     scene = PreparedVolumeScene(
         image_set.name, reference, cloud, stars, focus, solver,
         int(np.count_nonzero(stars.source_codes == GAIA_DR3_DEPTH_SOURCE)),
@@ -541,7 +555,7 @@ def _reconstruct_hd_cloud(
         auto_focus_b_xy=estimate_secondary_focus(layers.starless, focus),
         depth_input=depth_input, thickness_input=thickness_input, stars_image=_rgb8(stars_image),
         starless_working=starless, star_peak_xy=layers.peak_xy, depth_config=depth_config,
-        hd_config=config, local_edits=tuple(local_edits), **_voyage_wcs(star_config),
+        hd_config=config, local_edits=tuple(local_edits), _reflection_source=reflection_source, **_voyage_wcs(star_config),
     )
     return scene, len(star_config.gaia_sources or ())
 
@@ -637,7 +651,10 @@ def apply_local_edits_to_scene(
         depth_input=scene.depth_input, thickness_input=scene.thickness_input,
         config=scene.volume.config, local_edits=edits, _photometry=scene.volume._photometry,
     )
-    return replace(scene, volume=cloud, depth_config=depth_config, local_edits=edits,
+    stars, sprites = scene.stars, scene.sprites
+    if scene._reflection_source is not None:
+        stars, sprites = _anchor_reflection_stars(cloud, scene.star_peak_xy, *scene._reflection_source)
+    return replace(scene, volume=cloud, stars=stars, sprites=sprites, depth_config=depth_config, local_edits=edits,
                    build_volume_sec=time.perf_counter() - start)
 
 
@@ -681,7 +698,6 @@ def export_intermediate_maps(scene: PreparedVolumeScene, out_dir: str | Path) ->
     if not isinstance(cloud, HdNebulaCloud) or scene.stars_image is None:
         raise ValueError("请先构建高清云层场景")
     directory = Path(out_dir).expanduser().resolve()
-    _check_video_output_dir(scene, directory)
     cfg = scene.depth_config
     planes = {
         "starless": _rgb8(scene.starless_working), "stars": scene.stars_image,
@@ -690,14 +706,12 @@ def export_intermediate_maps(scene: PreparedVolumeScene, out_dir: str | Path) ->
         "dust_mask": cloud.dust_mask,
     }
     paths = {key: directory / f"{key}.png" for key in planes}
-    for path in paths.values():
-        if path.resolve() in scene._input_paths or path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
-            raise ValueError(f"中间图不能覆盖输入或链接文件：{path.name}")
+    _check_export_files(scene, directory, (path.name for path in paths.values()))
     directory.mkdir(parents=True, exist_ok=True)
     for key, plane in planes.items():
         if plane.ndim == 2:
             plane = np.rint(np.clip(plane, 0, 1) * 65535).astype(np.uint16)
-        Image.fromarray(plane).save(paths[key])
+        _save_png(paths[key], Image.fromarray(plane))
     return paths
 
 
@@ -902,7 +916,7 @@ def _scene_for_camera(
 def _camera_orbit_deg(scene: PreparedVolumeScene, config: CameraExportConfig) -> float:
     if config.orbit_deg is not None:
         return config.orbit_deg
-    return 45.0 if scene.resolved_target_type == "galaxy" else 32.0
+    return default_starship_orbit_deg(scene.resolved_target_type)
 
 
 def _camera_stars(scene: PreparedVolumeScene, camera_mode: str) -> StarField:
@@ -911,6 +925,13 @@ def _camera_stars(scene: PreparedVolumeScene, camera_mode: str) -> StarField:
             scene.stars, aspect=scene.aspect, fov_y_deg=scene.volume.fov_y_deg, seed=scene.stars.seed,
         )
     return scene.stars
+
+
+def _preview_dimensions(video_w: int, video_h: int, long_edge: int) -> tuple[int, int]:
+    """Fit both axes inside the preview budget without widening the horizontal ray cone."""
+    if video_w >= video_h:
+        return long_edge, (long_edge * video_h + video_w - 1) // video_w
+    return max(1, long_edge * video_w // video_h), long_edge
 
 
 def _render_preview_with_pose(
@@ -923,12 +944,11 @@ def _render_preview_with_pose(
     video_w, video_h = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
     video_aspect = video_w / video_h
     path, focus = _build_camera_path(scene, cam_cfg, video_aspect)
-    # Round height up so the preview's ray cone stays inside the export cone.
-    height = math.ceil(preview_width / video_aspect)
+    width, height = _preview_dimensions(video_w, video_h, preview_width)
     pose = path.poses[round(progress_t * (path.num_frames - 1))]
     scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event)
     stars = _camera_stars(scene, cam_cfg.camera_mode)
-    with preview_renderer(scene, stars, preview_width, height, lightweight=False,
+    with preview_renderer(scene, stars, width, height, lightweight=False,
                           post_process=cam_cfg.post_process, camera_mode=cam_cfg.camera_mode,
                           cancel_event=cancel_event) as (renderer, config):
         frame = renderer.render_frame(pose, config)
@@ -948,7 +968,7 @@ def _grade_frame(
 def render_single_preview_frame(
     scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, progress_t: float, preview_width: int = 960,
 ) -> np.ndarray:
-    """Render only the frame at the requested timeline fraction as uint8 RGB."""
+    """Render one uint8 RGB frame with preview_width as the long-edge limit."""
     frame, _ = _render_preview_with_pose(scene, cam_cfg, progress_t, preview_width)
     return frame
 
@@ -1000,9 +1020,7 @@ def _render_preview_sequence(
     check_cancelled(cancel_event)
     path, focus = build_camera_path_for_scene(scene, cam_cfg)
     video_w, video_h = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
-    aspect = video_w / video_h
-    width = max(1, math.floor(preview_width * min(1.0, aspect)))
-    height = max(1, math.ceil(preview_width * min(1.0, 1 / aspect)))
+    width, height = _preview_dimensions(video_w, video_h, preview_width)
     count = min(max_frames, max(20, round(cam_cfg.duration_sec * 12)))
     indices = np.rint(np.linspace(0, path.num_frames - 1, count)).astype(np.intp)
     check_cancelled(cancel_event)
@@ -1116,24 +1134,80 @@ def _crop_reference(
     ))
 
 
+def _share_video_name(master: Path, size: tuple[int, int], requested: bool) -> str | None:
+    return f"{master.stem}_share_1080p.mp4" if requested and max(size) > 1920 else None
+
+
 def _add_share_video(
     metrics: dict[str, object], master: Path, size: tuple[int, int], requested: bool,
 ) -> None:
-    if requested and max(size) > 1920:
-        share = transcode_share_video(master, master.with_name(f"{master.stem}_share_1080p.mp4"))
-        metrics["share_video_path"] = str(share)
+    if name := _share_video_name(master, size, requested):
+        metrics["share_video_path"] = str(transcode_share_video(master, master.with_name(name)))
 
 
-def _check_video_output_dir(scene: PreparedVolumeScene, out_dir: Path) -> None:
+def _check_output_directory(out_dir: Path, sample_dir: Path | None) -> None:
     if out_dir.is_relative_to(Path("E:/photo_out/0-深空天体").resolve()):
         raise ValueError("原始照片目录只读")
-    if (scene._sample_dir and out_dir.is_relative_to(scene._sample_dir)) or out_dir.is_relative_to(
+    if (sample_dir and out_dir.is_relative_to(sample_dir)) or out_dir.is_relative_to(
         (_ROOT / "datasets/samples").resolve()
     ):
         raise ValueError("Output directory must be outside the read-only sample directories")
-    for source in scene._input_paths:
-        if source.parent == out_dir and source.name.casefold().startswith(("frame_", "cygnus_wall_crop_")):
-            raise ValueError("Output key frames could overwrite an input image")
+
+
+def _check_video_output_dir(scene: PreparedVolumeScene, out_dir: Path) -> None:
+    _check_output_directory(out_dir, scene._sample_dir)
+
+
+def _check_export_files(scene: PreparedVolumeScene, directory: Path, names: Iterable[str]) -> None:
+    """Check the entire output set before rendering. Resolve only the parent, never a final link."""
+    directory = directory.resolve()
+    _check_video_output_dir(scene, directory)
+    inputs = {source.resolve() for source in scene._input_paths}
+    for name in names:
+        if not name or Path(name).name != name or name == "..":
+            raise ValueError(f"无效的导出文件名：{name}")
+        path = directory / name
+        if path in inputs:
+            raise ValueError(f"导出不能覆盖输入素材：{name}")
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or path.resolve() in inputs):
+            raise ValueError(f"导出不能覆盖输入素材、链接或特殊文件：{name}")
+
+
+def _save_png(path: Path, image: Image.Image) -> None:
+    # A long render leaves time for a link to appear after preflight. Replace
+    # the directory entry instead of opening an existing file for writing.
+    with NamedTemporaryFile(dir=path.parent, prefix=".frame-", suffix=".png", delete=False) as file:
+        temporary = Path(file.name)
+    try:
+        image.save(temporary, format="PNG")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+_CANYON_LAYER_FILES = ("layer_0_deep.png", "layer_1_cool.png", "layer_2_warm.png", "layer_3_dust.png")
+
+
+def _voyage_frames(count: int) -> tuple[int, ...]:
+    return tuple(round(index / 359 * (count - 1)) for index in (0, 140, 240, 359))
+
+
+def _video_frame_files(
+    sample_name: str, count: int, *, starship: bool, multiplane: bool,
+) -> tuple[dict[str, int], str | None]:
+    peak = count // 2
+    indices = _voyage_frames(count) if starship else (0, count // 4, peak, 3 * count // 4)
+    frames = {f"frame_{index:03d}.png": index for index in indices}
+    if not starship:
+        frames["frame_last.png"] = count - 1
+    crop = f"cygnus_wall_crop_f{peak:03d}.png" if not multiplane and sample_name.casefold() == "ngc7000" else None
+    return frames, crop
 
 
 def export_scene_video(
@@ -1147,6 +1221,20 @@ def export_scene_video(
     size = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
     path, focus = _build_camera_path(scene, cam_cfg, size[0] / size[1])
     scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event)
+    starship = cam_cfg.camera_mode == "starship_voyage"
+    multiplane = isinstance(scene.volume, MultiplaneNebulaCloud)
+    master_name = f"{scene.sample_name}_flythrough.mp4"
+    master = out_dir / master_name
+    share_name = _share_video_name(master, size, cam_cfg.also_export_1080p)
+    frames, crop = _video_frame_files(scene.sample_name, path.num_frames, starship=starship, multiplane=multiplane)
+    names = [master_name, "metrics.json", *frames]
+    if crop:
+        names.append(crop)
+    if share_name:
+        names.append(share_name)
+    if multiplane:
+        names.extend(("summary.json", *_CANYON_LAYER_FILES))
+    _check_export_files(scene, out_dir, names)
     reference = _crop_reference(scene.reference_preview, scene.aspect, size)
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics = _render_volume_video(
@@ -1154,10 +1242,9 @@ def export_scene_video(
         center_peak_crop=cam_cfg.camera_mode != "turntable",
         native_photometry=scene._native_photometry, sprites=scene.sprites, on_progress=on_progress,
         post_process=cam_cfg.post_process, focus_xy=focus, dual_focus=cam_cfg.camera_mode in ("dual_focus", "multi_focus"),
-        starship=cam_cfg.camera_mode == "starship_voyage", photo_star_count=scene.photo_star_count,
+        starship=starship, photo_star_count=scene.photo_star_count,
         cancel_event=cancel_event,
     )
-    master = out_dir / f"{scene.sample_name}_flythrough.mp4"
     metrics.update(
         camera_mode=cam_cfg.camera_mode, dolly_fraction=cam_cfg.dolly_fraction, orbit_deg=_camera_orbit_deg(scene, cam_cfg),
         aspect_preset=cam_cfg.aspect_preset,
@@ -1170,14 +1257,19 @@ def export_scene_video(
     )
     if cam_cfg.camera_mode == "starship_voyage":
         metrics.update(widefield_catalog_count=scene.widefield_catalog_count, photo_star_count=scene.photo_star_count)
+    if multiplane:
+        yaw = [math.degrees(math.atan2(p.target[0] - p.eye[0], p.eye[2] - p.target[2])) for p in path.poses]
+        metrics["effective_yaw_span_deg"] = max(yaw) - min(yaw)
     if cam_cfg.camera_mode == "dual_focus":
         metrics["focus_b_xy"] = scene.auto_focus_b_xy if cam_cfg.focus_b_xy is None else cam_cfg.focus_b_xy
-    if on_progress and cam_cfg.also_export_1080p and max(size) > 1920:
+    if on_progress and share_name:
         on_progress(path.num_frames, path.num_frames, "transcode")
     check_cancelled(cancel_event)
-    _add_share_video(metrics, master, size, cam_cfg.also_export_1080p)
-    (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    if isinstance(scene.volume, MultiplaneNebulaCloud):
+    if share_name:
+        _check_export_files(scene, out_dir, (share_name,))
+        _add_share_video(metrics, master, size, cam_cfg.also_export_1080p)
+    atomic_write_json(out_dir / "metrics.json", metrics)
+    if multiplane:
         _save_canyon_summary(out_dir, scene, path, reference, metrics, cancel_event)
     if on_progress:
         on_progress(path.num_frames, path.num_frames, "done")
@@ -1192,7 +1284,7 @@ def _save_canyon_summary(
     height, width = reference.shape[:2]
     source_luma = cv2.cvtColor(reference, cv2.COLOR_RGB2GRAY)
     source_sky = source_luma <= np.percentile(source_luma, 10)
-    frames = [round(index / 359 * (path.num_frames - 1)) for index in (0, 140, 240, 359)]
+    frames = _voyage_frames(path.num_frames)
     keyframes = {}
     for index in dict.fromkeys(frames):
         check_cancelled(cancel_event)
@@ -1222,11 +1314,11 @@ def _save_canyon_summary(
                           @ look_at(pose.eye, pose.target, pose.up))
     shifts, visible = {}, {}
     home_z = default_camera_z(cloud.fov_y_deg)
-    for index, (layer, short_name) in enumerate(zip(cloud.layers, ("deep", "cool", "warm", "dust"))):
+    for layer, filename in zip(cloud.layers, _CANYON_LAYER_FILES, strict=True):
         check_cancelled(cancel_event)
         thumb = Image.fromarray(_rgb8(np.dstack((layer.rgb, layer.alpha))))
         thumb.thumbnail((480, 480), Image.Resampling.LANCZOS)
-        thumb.save(out_dir / f"layer_{index}_{short_name}.png")
+        _save_png(out_dir / filename, thumb)
         h, w = layer.relief.shape
         relief = layer.relief[np.rint(uv[:, 1] * (h - 1)).astype(int), np.rint(uv[:, 0] * (w - 1)).astype(int)]
         z = layer.depth_z + relief
@@ -1250,18 +1342,17 @@ def _save_canyon_summary(
     half_height = 1.0 - z_min / home_z
     low, high = (-cloud.aspect * half_height, -half_height, z_min), (cloud.aspect * half_height, half_height, z_max)
     launch, arrival = path.poses[0], path.poses[-1]
-    yaw = [math.degrees(math.atan2(p.target[0] - p.eye[0], p.eye[2] - p.target[2])) for p in path.poses]
     summary = {
         **metrics, "is_widefield_nebula": True, "use_gaia": scene.gaia_requested, "keyframes": keyframes,
         "layer_depths_z": {layer.name: layer.depth_z for layer in cloud.layers},
         "camera": {"launch_z_over_home_z": launch.eye[2] / home_z, "end_z_over_home_z": arrival.eye[2] / home_z,
-                   "effective_yaw_span_deg": max(yaw) - min(yaw),
+                   "effective_yaw_span_deg": metrics["effective_yaw_span_deg"],
                    "base_inside_original_photo_all_frames": _poses_within_frustum(path.poses, width / height, low, high, -1e-6, home_z)},
         "launch_dark_sky": {"mask": "faintest luminance decile of the source at matching photo coordinates",
                             "source_median_dn": float(np.median(source_luma[source_sky])), "launch_median_dn": launch_sky},
         "parallax": {"frames": [start, end], "method": "projected shared home-ray probes on the displaced layers", "pairs": pairs},
     }
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    atomic_write_json(out_dir / "summary.json", summary)
 
 
 def _lift_photo_detail(
@@ -1360,9 +1451,7 @@ def _render_volume_video(
         config = VolumeRenderConfig(width, height)
         renderer_type = WgpuVolumeRenderer
     peak = path.num_frames // 2
-    key_indices = {0, path.num_frames // 4, peak, 3 * path.num_frames // 4}
-    if starship:
-        key_indices = {round(index / 359 * (path.num_frames - 1)) for index in (0, 140, 240, 359)}
+    frame_files, crop_file = _video_frame_files(sample_name, path.num_frames, starship=starship, multiplane=multiplane)
     key_frames: dict[str, np.ndarray] = {}
     video_path = out_dir / f"{sample_name}_flythrough.mp4"
     last_luma: np.ndarray | None = None
@@ -1391,15 +1480,16 @@ def _render_volume_video(
                 video.write_frame(frame)
                 if index == 0:
                     first_frame = frame
-                if index in key_indices:
-                    key_frames[f"frame_{index:03d}.png"] = frame
-                if index == peak and not multiplane and sample_name.casefold() == "ngc7000":
+                for filename, frame_index in frame_files.items():
+                    if index == frame_index:
+                        key_frames[filename] = frame
+                if index == peak and crop_file:
                     if center_peak_crop:
                         crop = frame[round(0.265 * height):round(0.735 * height),
                                      round(0.285 * width):round(0.715 * width)]
                     else:
                         crop = frame[round(0.53 * height):, round(0.57 * width):]
-                    key_frames[f"cygnus_wall_crop_f{index:03d}.png"] = crop
+                    key_frames[crop_file] = crop
                 luma = cv2.transform(frame.astype(np.float32), _LUMA_BT709)
                 max_black_pixels = max(max_black_pixels, luma.size - cv2.countNonZero(luma))
                 if last_luma is not None:
@@ -1411,11 +1501,9 @@ def _render_volume_video(
             if on_progress:
                 on_progress(path.num_frames, path.num_frames, "encode")
         total_render_sec = time.perf_counter() - start
-    if not starship:
-        key_frames["frame_last.png"] = frame
     for filename, key_frame in key_frames.items():
         check_cancelled(cancel_event)
-        Image.fromarray(key_frame).save(out_dir / filename)
+        _save_png(out_dir / filename, Image.fromarray(key_frame))
 
     first = first_frame.astype(np.float32)
     ref_error = first - reference

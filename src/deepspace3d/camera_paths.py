@@ -25,6 +25,10 @@ _CORNER_SIGNS = np.array(((-1, -1), (-1, 1), (1, -1), (1, 1)))
 _FOCUS_LIMIT = 0.55
 
 
+def default_starship_orbit_deg(target_type: str) -> float:
+    return 45.0 if target_type == "galaxy" else 32.0
+
+
 def pose_stays_within_frustum(
     pose: CameraPose,
     aspect: float,
@@ -833,7 +837,12 @@ def build_nebula_canyon_path(
                                   (0.505, -0.075, -0.12), (0.495, 0.0, 0.0)),
     )
     lateral = min(1.0, aspect / 1.25)
-    start_yaw = -math.radians(min(28.0, max(0.0, sweep_deg))) * lateral / 2.0
+    if not 0 <= sweep_deg <= STARSHIP_ORBIT_RANGE[1]:
+        raise ValueError("Canyon sweep must be between 0 and 60 degrees")
+    start_yaw = -math.radians(sweep_deg) / 2.0
+    # Let the camera pivot around the back sheet for the part of a wide
+    # sweep that would otherwise pan beyond the photograph.
+    pan_share = min(1.0, 28.0 * lateral / sweep_deg) if sweep_deg else 1.0
     focus_x = float(np.clip(focus_xy[0], -0.5 * aspect, 0.5 * aspect))
     focus_y = min(0.52, max(-0.52, focus_xy[1]))
     base_z, relief = _LAYER_DEPTHS[0], _RELIEF_AMPLITUDES[0]
@@ -848,9 +857,11 @@ def build_nebula_canyon_path(
         yaw = start_yaw * (dive - 2.0 * glide + 0.28 * coast)
         pitch = math.radians(-3.0 * dive + 7.5 * glide - 1.5 * coast)
         roll = math.radians(3.8) * math.sin(math.tau * glide)
-        eye = (focus_x * (0.80 * dive - 0.24 * glide) + lateral * (0.04 * dive + 0.30 * glide + 0.025 * coast),
+        eye_z = float(distance(t)) * home_z
+        shift = (eye_z - base_z) * (math.tan(yaw * pan_share) - math.tan(yaw))
+        eye = (focus_x * (0.80 * dive - 0.24 * glide) + lateral * (0.04 * dive + 0.30 * glide + 0.025 * coast) + shift,
                focus_y * (0.80 * dive - 0.24 * glide) - 0.06 * dive + 0.14 * glide,
-               float(distance(t)) * home_z)
+               eye_z)
         forward = (math.sin(yaw) * math.cos(pitch), math.sin(pitch), -math.cos(yaw) * math.cos(pitch))
         right = (math.cos(yaw), 0.0, math.sin(yaw))
         up = (-math.sin(yaw) * math.sin(pitch), math.cos(pitch), math.cos(yaw) * math.sin(pitch))

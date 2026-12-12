@@ -13,7 +13,7 @@ from PIL import GifImagePlugin, Image
 
 from .camera_paths import _framing_fov, pose_stays_within_frustum
 from .contracts import CameraPose, default_camera_z
-from .pipeline import PreparedVolumeScene, _ROOT
+from .pipeline import PreparedVolumeScene, _check_export_files
 from .presets import PostProcessConfig, _project_focus_uv, apply_post_process
 from .renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
 from .renderers.wgpu_volume_renderer import VolumeRenderConfig, WgpuVolumeRenderer
@@ -135,11 +135,10 @@ def _render_poses(
 
 
 def _output_path(scene: PreparedVolumeScene, path: Path) -> Path:
-    path = Path(path).expanduser().resolve()
-    if (path in scene._input_paths or path.is_relative_to((_ROOT / "datasets/samples").resolve())
-            or (scene._sample_dir and path.is_relative_to(scene._sample_dir))):
-        raise ValueError("Stereo output must be outside the sample directory and cannot replace an input image")
-    return path
+    path = Path(path).expanduser()
+    directory = path.parent.resolve()
+    _check_export_files(scene, directory, (path.name,))
+    return directory / path.name
 
 
 def _save_image(path: Path, image: Image.Image, format_name: str, **options) -> Path:

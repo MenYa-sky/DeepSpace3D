@@ -20,7 +20,7 @@ import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, time
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from xml.parsers.expat import ExpatError
@@ -39,6 +39,7 @@ _ASTAP_LOCATIONS = (r"H:\astap\astap.exe", r"C:\Program Files\astap\astap.exe", 
 _PROJECT_ASTAP = Path(__file__).resolve().parents[2] / "tools" / "astap"
 _ASTAP_RASTER = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 _ASTAP_FITS = {".fits", ".fit", ".fts"}
+_ASTAP_TIMEOUT_TTL_SEC = 5 * 60
 _DEFAULT_ROW_LIMIT = 8000
 _DEFAULT_MAX_G_MAG = 16.5
 _GAIA_TAP_ENDPOINTS = (
@@ -380,6 +381,19 @@ def _run_astap(command: list[str], cwd: Path, timeout: float, cancel_event: Even
                 process.communicate()
 
 
+def _cached_astap_failure(marker: Path) -> bool:
+    """A busy machine can time out on a solvable image. Retry after a short cooldown."""
+    try:
+        data = json.loads(marker.read_text(encoding="ascii"))
+        if not isinstance(data, dict) or data.get("version") != 2:
+            return False
+        if data.get("reason") == "timeout":
+            return 0 <= time() - marker.stat().st_mtime < _ASTAP_TIMEOUT_TTL_SEC
+        return data.get("reason") == "no_solution"
+    except (OSError, ValueError):
+        return False
+
+
 def solve_image_wcs(
     image_path: str | Path,
     *,
@@ -428,7 +442,7 @@ def solve_image_wcs(
         if (header := _astap_header(cached_dir / name)) is not None:
             if result := _wcs_result(header, "astap"):
                 return result
-    if any((base / failed_name).is_file() for base in (*read_cache_dirs, directory)):
+    if any(_cached_astap_failure(base / failed_name) for base in (*read_cache_dirs, directory)):
         return None
     executable = find_astap_executable(astap_exe)
     if executable is None:

@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from .contracts import default_camera_z
-from .hd_cloud import _limit_slice_slope
+from .hd_cloud import HdCloudConfig, HdNebulaCloud, _limit_slice_slope
 from .nebula_depth import _smooth, estimate_nebula_depth_and_thickness
 from .volumetric_nebula import _pull_glow, _smoothstep
 
@@ -139,7 +139,7 @@ def _inpaint_glow(rgb: np.ndarray, alpha: np.ndarray, threshold: float, texture:
 
 def build_multiplane_nebula(
     starless_rgb: np.ndarray, *, star_xy: np.ndarray | None = None, fov_y_deg: float = 45.0,
-    max_edge: int = 2400, seed: int = 42,
+    max_edge: int = 2400, seed: int = 42, source_cloud: HdNebulaCloud | None = None,
 ) -> MultiplaneNebulaCloud:
     """Separate photographic color and dust, then reconstruct the gas behind each cutout.
 
@@ -157,9 +157,18 @@ def build_multiplane_nebula(
     h, w = rgb.shape[:2]
     rgb = _resize_photo(rgb, min(max_edge, 2400))
     height, width = rgb.shape[:2]
-    if star_xy is not None and (height, width) != (h, w):
-        star_xy = (star_xy + 0.5) * np.float32((width / w, height / h)) - 0.5
-    maps = estimate_nebula_depth_and_thickness(rgb, star_xy=star_xy)
+    if source_cloud is None:
+        if star_xy is not None and (height, width) != (h, w):
+            star_xy = (star_xy + 0.5) * np.float32((width / w, height / h)) - 0.5
+        maps = estimate_nebula_depth_and_thickness(rgb, star_xy=star_xy)
+        dust_mask, depth = maps.dust_mask, maps.depth
+    else:
+        # These maps already include the target preset, cavity, imported maps
+        # and local edits. Downsample the same geometry for live preview.
+        if source_cloud.edited_depth.shape != (h, w):
+            raise ValueError("Source cloud dimensions must match the starless image")
+        dust_mask = _resize_photo(source_cloud.dust_mask, max(height, width))
+        depth = _resize_photo(source_cloud.edited_depth, max(height, width))
     short = min(height, width)
     luma = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     fine = _smooth(luma, max(0.65, 0.0015 * short))
@@ -170,8 +179,8 @@ def build_multiplane_nebula(
 
     # Boost weaker dust evidence in softly stretched photos. Retain the
     # surrounding-light test so dark sky alone cannot form an opaque cliff.
-    dust_scale = max(0.32, float(np.percentile(maps.dust_mask, 98)))
-    dust = _smoothstep((maps.dust_mask * max(1.0, 0.66 / dust_scale) - 0.16) / 0.55)
+    dust_scale = max(0.32, float(np.percentile(dust_mask, 98)))
+    dust = _smoothstep((dust_mask * max(1.0, 0.66 / dust_scale) - 0.16) / 0.55)
     obscuration = dust * _smoothstep((broad - local + 0.03) / 0.12)
     dust_matte = 0.88 * _smooth(obscuration, feather)
     dust_rgb = 0.08 * rgb
@@ -219,16 +228,33 @@ def build_multiplane_nebula(
     deep_rgb = 0.26 * diffuse + 0.74 * behind_warm
     cool_rgb, cool_alpha = _split_linear(behind_warm_light, _srgb_to_linear(deep_rgb), cool_matte)
 
-    depth = _smooth(maps.depth, max(1.0, 0.025 * short))
-    extent = max(0.04, float(np.max(np.abs(depth))))
+    sigma = max(1.0, 0.025 * short)
+    depth = _smooth(depth, sigma)
+    spacing = 1.0
+    spread = None
+    if source_cloud is None:
+        depth = depth / max(0.04, float(np.max(np.abs(depth))))
+    else:
+        # Keep the base sheet fixed for the camera's frustum test. Even at
+        # minimum thickness leave room between the sheets for the star bands.
+        defaults = HdCloudConfig()
+        thickness_scale = source_cloud.config.cloud_thickness / defaults.cloud_thickness
+        spacing += 0.12 * (min(thickness_scale, 2.5) - 1.0)
+        thickness = _resize_photo(source_cloud.edited_thickness, max(height, width))
+        spread = (_smooth(thickness, sigma) - 0.17) * thickness_scale
+        # A fixed reference preserves the strength slider and uniform map edits.
+        # Bound the displacement so no two neighboring sheets can intersect.
+        depth = depth / (0.25 * defaults.depth_range)
     textures = ((deep_rgb, np.ones_like(luma)), (cool_rgb, cool_alpha), (warm_rgb, warm_alpha), (dust_rgb, dust_alpha))
-    layers = tuple(
-        MultiplaneLayer(color, alpha, z, _limit_slice_slope(depth * (amplitude / extent), feather, slope=0.26), name)
-        for (color, alpha), z, amplitude, name in zip(textures, _LAYER_DEPTHS, _RELIEF_AMPLITUDES, _LAYER_NAMES)
-    )
+    layers = []
+    for (color, alpha), z, amplitude, name in zip(textures, _LAYER_DEPTHS, _RELIEF_AMPLITUDES, _LAYER_NAMES):
+        offset = z - _LAYER_DEPTHS[0]
+        surface = depth if spread is None else np.tanh(depth + offset * spread / amplitude)
+        relief = _limit_slice_slope(surface * amplitude, feather, slope=0.26)
+        layers.append(MultiplaneLayer(color, alpha, z + offset * (spacing - 1.0), relief, name))
     aspect = w / h
     z_min = layers[0].depth_z + float(layers[0].relief.min())
     z_max = layers[-1].depth_z + float(layers[-1].relief.max())
     half_height = (1.0 + 2.0 * _BASE_GUARD) * (1.0 - z_min / home_z)
-    return MultiplaneNebulaCloud(layers, aspect, fov_y_deg, (-aspect * half_height, -half_height, z_min),
-                                (aspect * half_height, half_height, z_max), maps.dust_mask)
+    return MultiplaneNebulaCloud(tuple(layers), aspect, fov_y_deg, (-aspect * half_height, -half_height, z_min),
+                                (aspect * half_height, half_height, z_max), dust_mask)

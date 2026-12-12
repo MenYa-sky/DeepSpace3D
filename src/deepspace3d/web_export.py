@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from .camera_paths import resolve_focus_points
 from .celestial_dome import SKY_FILES, export_celestial_dome
 from .contracts import default_camera_z
 from .hd_cloud import _OVERSCAN
@@ -103,8 +104,13 @@ def _write_stars(scene, camera_mode, folder, cfg):
     return layout
 
 
-def _tour(scene, camera):
-    path, _ = build_camera_path_for_scene(scene, camera)
+def _tour(scene, camera, enabled):
+    if not enabled:
+        focus = camera.focus_xy or scene.default_camera_focus(camera.camera_mode)
+        if camera.camera_mode == "multi_focus":
+            focus = resolve_focus_points(camera.focus_points, scene.auto_focus_xy, scene.auto_focus_b_xy, scene.aspect)[0]
+        return [], focus
+    path, focus = build_camera_path_for_scene(scene, camera)
     # Uniform time samples, including both ends of the authored loop.
     indices = np.unique(np.rint(np.linspace(0, path.num_frames - 1, min(path.num_frames, 121))).astype(int))
     poses = []
@@ -112,7 +118,7 @@ def _tour(scene, camera):
         p = path.poses[i]
         poses.append([round(float(v), 7) for v in
                       (i / max(1, path.num_frames - 1), *p.eye, *p.target, p.fov_y_deg, *p.up)])
-    return poses
+    return poses, focus
 
 
 def _check_scene(scene: PreparedVolumeScene, out: Path) -> None:
@@ -124,7 +130,7 @@ def _check_scene(scene: PreparedVolumeScene, out: Path) -> None:
 def _write_scene(scene, cam_cfg, stage, cfg, progress, *, gallery=False):
     cloud = scene.volume
     w, h = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
-    poses = _tour(scene, cam_cfg) if cfg.include_auto_tour else []
+    poses, focus = _tour(scene, cam_cfg, cfg.include_auto_tour)
     layers = (("underlay.webp", cloud.underlay_rgb), ("dust.webp" if gallery else "dust.png", cloud.dust_transmittance),
               ("foreground.webp", cloud.foreground_rgb),
               ("alpha.webp" if gallery else "foreground_alpha.png", cloud.foreground_alpha))
@@ -158,8 +164,9 @@ def _write_scene(scene, cam_cfg, stage, cfg, progress, *, gallery=False):
                     home_z=default_camera_z(cloud.fov_y_deg), bounds_min=cloud.bounds_min,
                     bounds_max=cloud.bounds_max, overscan=_OVERSCAN, geometry_ranges=ranges,
                     post_process={k: getattr(cam_cfg.post_process, k) for k in
-                                  ("exposure", "contrast", "saturation", "temperature",
+                                  ("exposure", "contrast", "saturation", "temperature", "dof_strength",
                                    "closeup_sharpen", "micro_filament")},
+                    focus_xy=tuple(map(float, focus)), moving_focus=cam_cfg.camera_mode in ("dual_focus", "multi_focus"),
                     tour_poses=poses, tour_aspect=w / h, tour_duration_sec=cam_cfg.duration_sec,
                     stars_layout=layout, slice_profiles={
                         name: np.concatenate((_slices(main, False), _slices(front, True))).tolist()
@@ -177,7 +184,7 @@ def _copy_viewer(stage):
         shutil.copyfile(Path(__file__).with_name("web") / name, stage / name)
 
 
-def _stage_export(out, cleanup):
+def _stage_export(out, cleanup, *, gallery=False):
     out.mkdir(parents=True, exist_ok=True)
     lock = out / ".web-export-in-progress"
     try:
@@ -185,6 +192,12 @@ def _stage_export(out, cleanup):
     except FileExistsError as exc:
         raise ValueError(f"此目录有未结束的网页导出任务：{out}") from exc
     cleanup.callback(lock.rmdir)
+    # The viewer discovers the package type by these filenames. Never leave
+    # conflicting entry points, or overwrite assets inside a gallery target.
+    for name in ("scene.json" if gallery else "gallery.json", "manifest.json"):
+        marker = out / name
+        if marker.exists() or marker.is_symlink():
+            raise ValueError(f"此目录已有其他类型的网页包（{name}），请另选输出目录：{out}")
     return Path(cleanup.enter_context(TemporaryDirectory(dir=lock)))
 
 
@@ -305,7 +318,7 @@ def export_web_gallery(targets: Sequence[GalleryTargetSpec], out_dir: str | Path
         _check_destination(out / name, inputs, directory=False)
 
     with ExitStack() as cleanup:
-        stage = _stage_export(out, cleanup)
+        stage = _stage_export(out, cleanup, gallery=True)
         sizes = {}
         for target, folder in zip(targets, folders):
             destination = stage / folder

@@ -220,6 +220,38 @@ void main() {
 }
 `;
 
+// Approximate the desktop Gaussian with a separable 1:3:3:1 kernel over
+// prefiltered mip levels. The sample count stays fixed as resolution grows.
+const dofFS = `
+uniform sampler2D gradedImage;
+uniform vec2 focusUV;
+uniform float dofStrength;
+out vec4 color;
+vec3 blurRow(vec2 uv, float stepX, float lod) {
+    vec2 dx = vec2(stepX,0.0);
+    return (textureLod(gradedImage,uv-1.5*dx,lod).rgb
+        + 3.0*textureLod(gradedImage,uv-0.5*dx,lod).rgb
+        + 3.0*textureLod(gradedImage,uv+0.5*dx,lod).rgb
+        + textureLod(gradedImage,uv+1.5*dx,lod).rgb) * 0.125;
+}
+void main() {
+    vec2 size = vec2(textureSize(gradedImage,0));
+    float edge = min(size.x,size.y);
+    vec2 uv = gl_FragCoord.xy/size;
+    float radius = length(gl_FragCoord.xy-focusUV*size)/edge;
+    float blend = dofStrength*smoothstep(0.16,0.66,radius);
+    vec3 sharp = texelFetch(gradedImage,ivec2(gl_FragCoord.xy),0).rgb;
+    if (blend == 0.0) { color = vec4(sharp,1.0); return; }
+    float sigma = max(0.1,0.006*edge*dofStrength);
+    float lod = max(0.0,log2(sigma));
+    vec2 dy = vec2(0.0,sigma/size.y);
+    float dx = sigma/size.x;
+    vec3 blurred = (blurRow(uv-1.5*dy,dx,lod) + 3.0*blurRow(uv-0.5*dy,dx,lod)
+                  + 3.0*blurRow(uv+0.5*dy,dx,lod) + blurRow(uv+1.5*dy,dx,lod))*0.125;
+    color = vec4(mix(sharp,blurred,blend),1.0);
+}
+`;
+
 const skyCameraGLSL = `
 uniform mat3 skyAxes;
 uniform vec2 skyLens;
@@ -764,6 +796,29 @@ function renderer(gl, celestial) {
         unit,tex:texture(gl,unit,gl.NEAREST),fb:gl.createFramebuffer()
     }));
     let allocatedWidth = 0, allocatedHeight = 0, opticalScale = 1;
+    // Allocate the post-process pass only for scenes using depth of field.
+    // Units 0–7 hold the scene, 8–9 hold the gallery transition and sky.
+    let dof;
+    function dofTarget() {
+        if (!dof) {
+            dof = {...program(gl,screenVS,dofFS),tex:texture(gl,10,gl.LINEAR),fb:gl.createFramebuffer()};
+            gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+            gl.useProgram(dof.handle);
+            gl.uniform1i(dof.u.gradedImage,10);
+        }
+        gl.activeTexture(gl.TEXTURE0+10);
+        gl.bindTexture(gl.TEXTURE_2D,dof.tex);
+        if (dof.width!==allocatedWidth || dof.height!==allocatedHeight) {
+            gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,allocatedWidth,allocatedHeight,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+            gl.bindFramebuffer(gl.FRAMEBUFFER,dof.fb);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,dof.tex,0);
+            if (gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)
+                throw Error("无法创建景深缓冲区");
+            dof.width = allocatedWidth;
+            dof.height = allocatedHeight;
+        }
+        return dof.fb;
+    }
     function allocate(w,h,useFloat) {
         let ok = true;
         for (const {unit,tex,fb} of targets) {
@@ -840,10 +895,26 @@ function renderer(gl, celestial) {
                 gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,batch.count);
             }
             gl.disable(gl.BLEND);
-            gl.bindFramebuffer(gl.FRAMEBUFFER,flight ? targets[2].fb : null);
+            const output = flight ? targets[2].fb : null;
+            const strength = scene.post_process.dof_strength ?? 0;
+            gl.bindFramebuffer(gl.FRAMEBUFFER,strength > 0 ? dofTarget() : output);
             gl.bindVertexArray(null);
             use(resolve);
             gl.drawArrays(gl.TRIANGLES,0,3);
+            if (strength > 0) {
+                gl.bindFramebuffer(gl.FRAMEBUFFER,output);
+                gl.generateMipmap(gl.TEXTURE_2D);
+                gl.useProgram(dof.handle);
+                // Project the same z=0 focal point as the desktop preview.
+                // The framebuffer's Y axis points up, unlike the image array.
+                const [fx,fy] = camera.focus ?? scene.focus_xy ?? [0,0];
+                const offset = [fx-x,fy-y,-z], depth = dot(offset,forward);
+                const scale = depth > 0.05 ? 0.5*camera.lens/depth : 0;
+                gl.uniform2f(dof.u.focusUV,clamp(0.5+scale*dot(offset,right)/camera.viewport,0,1),
+                             clamp(0.5+scale*dot(offset,up),0,1));
+                gl.uniform1f(dof.u.dofStrength,strength);
+                gl.drawArrays(gl.TRIANGLES,0,3);
+            }
         }
         if (flight) celestial.draw(flight,camera,scene);
     }
@@ -897,7 +968,8 @@ function tourAt(scene,t) {
     const yaw = Math.atan2(dir[0],-dir[2]), pitch = Math.atan2(dir[1],Math.hypot(dir[0],dir[2]));
     const {right,up} = basis({yaw,pitch,roll:0});
     const worldUp = p.slice(8,11);
-    return {eye,yaw,pitch,roll:Math.atan2(dot(worldUp,right),dot(worldUp,up)),fov:p[7],frameAspect:scene.tour_aspect};
+    return {eye,yaw,pitch,roll:Math.atan2(dot(worldUp,right),dot(worldUp,up)),fov:p[7],frameAspect:scene.tour_aspect,
+            focus:scene.moving_focus ? p.slice(4,6) : scene.focus_xy};
 }
 
 function report(error) {
@@ -996,6 +1068,7 @@ function poseBetween(a,b,t) {
     const angle = (x,y) => x + t*Math.atan2(Math.sin(y-x),Math.cos(y-x));
     return {
         eye:a.eye.map((value,i) => mix(value,b.eye[i],t)),
+        focus:a.focus?.map((value,i) => mix(value,b.focus[i],t)),
         yaw:angle(a.yaw,b.yaw),pitch:angle(a.pitch,b.pitch),roll:angle(a.roll,b.roll),
         fov:mix(a.fov,b.fov,t),frameAspect:mix(a.frameAspect,b.frameAspect,t)
     };
@@ -1014,7 +1087,8 @@ async function start() {
     const celestial = gallery && celestialRenderer(gl,[...targets.values()]);
     const gpu = renderer(gl,celestial);
     if (celestial) skyAssets.then(celestial.upload).catch(error => console.warn("天空背景载入失败",error));
-    const home = () => ({eye:[0,0,scene.home_z],yaw:0,pitch:0,roll:0,fov:scene.fov_y_deg,frameAspect:scene.aspect});
+    const home = () => ({eye:[0,0,scene.home_z],yaw:0,pitch:0,roll:0,fov:scene.fov_y_deg,
+                         frameAspect:scene.aspect,focus:scene.focus_xy});
     let camera = home(), viewport = gpu.resize(), auto = scene.tour_poses.length>0;
     let elapsed = 0, previous = null, pending = 0, noticeTimer;
     let warp = null, preferTour = true;

@@ -8,7 +8,6 @@ from queue import Empty, Queue
 from threading import Thread
 import json
 import shutil
-import subprocess
 
 from astropy.coordinates import SkyCoord
 import numpy as np
@@ -21,6 +20,7 @@ from deepspace3d.celestial_dome import (
 )
 from deepspace3d.web_export import WebExportConfig
 from test_v1_2_m1_web_warp_gallery import targets
+from web_browser import headless_browser
 
 
 def test_offline_dome_is_deterministic_compact_and_aligned(tmp_path, monkeypatch):
@@ -348,15 +348,15 @@ def test_chromium_slew_progress_stable_idle_and_recovery(targets, tmp_path):
                 "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--window-size=480,640",
                 "--force-device-scale-factor=1", f"--user-data-dir={tmp_path / 'browser'}",
                 f"http://127.0.0.1:{server.server_port}/?target=b"]
-        with subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
-            try:
-                result = results.get(timeout=95)
-            except Empty:
-                pytest.fail(f"Browser did not finish the WebGL2 probe (exit code {process.poll()})")
-            finally:
-                process.terminate()
-                server.shutdown()
-                thread.join()
+        try:
+            with headless_browser(args) as process:
+                try:
+                    result = results.get(timeout=95)
+                except Empty:
+                    pytest.fail(f"Browser did not finish the WebGL2 probe (exit code {process.poll()})")
+        finally:
+            server.shutdown()
+            thread.join()
     assert "error" not in result and not result["errors"], result
     for key in ("extended", "captionCleared", "ignoresInvalid", "stayedInPullback", "recovered",
                 "retried", "swapped", "idleExact", "reclaimed", "sawLines"):

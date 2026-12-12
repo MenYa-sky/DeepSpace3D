@@ -88,6 +88,27 @@ def test_shared_bundle_and_legacy_geometry(targets, tmp_path):
         subprocess.run([node, "--check", str(viewer)], check=True, capture_output=True, text=True)
 
 
+def test_refuse_mixing_package_types_without_changing_the_first_export(targets, tmp_path):
+    gallery = tmp_path / "gallery"
+    single = tmp_path / "single"
+    publish_gallery(targets[:1], gallery)
+    scene, camera = targets[0].scene, targets[0].camera
+    export_web_bundle(scene, camera, single)
+
+    def snapshot():
+        return {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="gallery.json"):
+        export_web_bundle(scene, camera, gallery)
+    with pytest.raises(ValueError, match="scene.json"):
+        publish_gallery(targets, single)
+    with pytest.raises(ValueError, match="manifest.json"):
+        export_web_bundle(scene, camera, gallery / "targets/a")
+    assert snapshot() == before
+    assert not list(tmp_path.rglob(".web-export-in-progress"))
+
+
 def test_gallery_rejects_unsafe_destinations(targets, tmp_path):
     out = tmp_path / "gallery"
     for specs, kwargs in (([], {}), ([targets[0], targets[0]], {}), (targets, {"default_id": "missing"}),

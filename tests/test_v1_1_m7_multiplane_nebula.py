@@ -93,9 +93,48 @@ def test_canyon_dive_and_sweep_are_continuous():
     assert path.poses[0].target == (0, 0, 0)
     assert eyes[400, 2] == pytest.approx(0.55 * default_camera_z())
     assert eyes[-1, 2] == pytest.approx(0.495 * default_camera_z()) and np.all(np.diff(eyes[:, 2]) < 0)
-    assert np.ptp(angles) == pytest.approx(28)
+    assert np.ptp(angles) == pytest.approx(35)
     assert fovs[0] == 45 and max(fovs) == pytest.approx(52, abs=0.1)
     assert np.max(np.abs(np.diff(eyes, n=2, axis=0))) < 0.001
+
+
+@pytest.mark.parametrize("aspect", [1.5, 2 / 3])
+def test_canyon_honors_the_entire_starship_angle_control(aspect):
+    for sweep in (15, 28, 32, 45, 60):
+        poses = build_nebula_canyon_path(41, aspect=aspect, sweep_deg=sweep).poses
+        dirs = np.array([pose.target for pose in poses]) - np.array([pose.eye for pose in poses])
+        angles = np.rad2deg(np.arctan2(dirs[:, 0], -dirs[:, 2]))
+        assert np.ptp(angles) == pytest.approx(sweep)
+
+
+def test_widefield_uses_prepared_geometry_for_live_and_full_resolution(tmp_path, photo_rgb):
+    path = tmp_path / "ngc7000.png"
+    Image.fromarray(np.uint8(255 * photo_rgb)).save(path)
+    cfg = pipeline.VolumeSceneConfig(path, use_gaia=False, target_type="emission")
+    original = pipeline.prepare_volume_scene(cfg)
+    assert original._widefield_starship
+    cloud = original._starship_scene.volume
+    preview = original._build_starship_scene(working_edge=128).volume
+    for name, delta in (("depth", (0.2, 0)), ("thickness", (0, -0.16))):
+        edit = pipeline.LocalEdit(0.5, 0.5, 0.16, *delta)
+        edited = pipeline.apply_local_edits_to_scene(original, [edit])
+        for a, b in ((cloud, edited._starship_scene.volume),
+                     (preview, edited._build_starship_scene(working_edge=128).volume)):
+            assert np.max(np.abs(a.layers[2].relief - b.layers[2].relief)) > 0.001, name
+            np.testing.assert_array_equal(a.layers[2].rgb, b.layers[2].rgb)
+
+    plane = tmp_path / "map.png"
+    Image.fromarray(np.full((80, 90), 245, dtype=np.uint8)).save(plane)
+    for change in (dict(cavity_mode=True), dict(depth_range=0.05), dict(depth_map_path=plane),
+                   dict(thickness_map_path=plane), dict(cloud_thickness=0), dict(cloud_thickness=0.6)):
+        scene = pipeline.prepare_volume_scene(replace(cfg, **change))
+        other = scene._starship_scene.volume
+        assert np.max(np.abs(cloud.layers[2].relief - other.layers[2].relief)) > 1e-5, change
+        assert other.layers[0].depth_z == cloud.layers[0].depth_z
+        if "cloud_thickness" in change:
+            assert other.layers[3].depth_z != cloud.layers[3].depth_z
+        for a, b in zip(other.layers, other.layers[1:]):
+            assert a.depth_z + a.relief.max() < b.depth_z + b.relief.min()
 
 
 def test_star_bands_use_back_to_front_order_and_include_boundary_stars():
@@ -131,13 +170,14 @@ def test_gpu_dust_occludes_background_stars_and_slides_off_the_glow(photo_rgb):
     assert fades[0] < fades[1] < fades[2] < fades[3] < fades[4] == fades[5]
 
 
-def test_gpu_canyon_stays_inside_the_photo_with_no_black_rim(photo_rgb):
+@pytest.mark.parametrize("sweep", [35, 60])
+def test_gpu_canyon_stays_inside_the_photo_with_no_black_rim(photo_rgb, sweep):
     with WgpuMultiplaneRenderer() as renderer:
         for photo, size in ((photo_rgb, (270, 180)), (photo_rgb.transpose(1, 0, 2), (120, 180))):
             cloud = build_multiplane_nebula(photo)
             renderer.upload_scene(cloud, _stars(), texture_edge=150)
             cfg = MultiplaneRenderConfig(*size)
-            poses = build_nebula_canyon_path(25, sweep_deg=35, focus_xy=(0.7, 0.5), aspect=cloud.aspect).poses
+            poses = build_nebula_canyon_path(25, sweep_deg=sweep, focus_xy=(0.7, 0.5), aspect=cloud.aspect).poses
             base = cloud.layers[0]
             home_z = default_camera_z()
             z_min, z_max = base.depth_z + float(base.relief.min()), base.depth_z + float(base.relief.max())

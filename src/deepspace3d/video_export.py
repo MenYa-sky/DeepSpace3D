@@ -50,8 +50,11 @@ def transcode_share_video(
     """Downscale an existing MP4 to an aspect-preserving, web-ready H.264 variant."""
     from imageio_ffmpeg import get_ffmpeg_exe
 
-    source, dest = Path(source_mp4).resolve(strict=True), Path(dest_mp4).resolve()
-    if source == dest:
+    source, dest = Path(source_mp4).resolve(strict=True), Path(dest_mp4)
+    dest = dest.parent.resolve() / dest.name
+    if dest.is_symlink() or dest.is_junction() or (dest.exists() and dest.stat().st_nlink > 1):
+        raise ValueError("Share video cannot replace a link")
+    if source == dest or (dest.exists() and source.samefile(dest)):
         raise ValueError("share video must use a different path from the master")
     if max_long_edge < 2 or not 0 <= crf <= 51:
         raise ValueError("max_long_edge must be at least 2 and crf must be in [0, 51]")

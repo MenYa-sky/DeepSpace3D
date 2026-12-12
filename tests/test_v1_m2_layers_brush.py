@@ -116,6 +116,45 @@ def test_cloud_only_rebuild_and_auxiliary_views(sample_layers, monkeypatch):
         render_auxiliary_view(edited, "invalid")
 
 
+def test_reflection_edits_reanchor_stars_from_original_measurements(sample_layers, monkeypatch):
+    sample, _, _ = sample_layers
+    cfg = VolumeSceneConfig(sample, use_gaia=False, target_type="reflection")
+    edit = LocalEdit(0.73, 0.57, 0.18, depth_delta=0.25)
+    original = prepare_volume_scene(cfg)
+    rebuilt = prepare_volume_scene(replace(cfg, cavity_mode=True, local_edits=(edit,)))
+    assert original.sprite_count > 0
+    assert not np.array_equal(original.stars.positions, rebuilt.stars.positions)
+    monkeypatch.setattr(pipeline, "separate_stars_and_nebula", _unexpected)
+    monkeypatch.setattr(pipeline, "extract_star_sprite_atlas", _unexpected)
+    current = original
+    for _ in range(2):
+        for edits, cavity, expected in (((edit,), True, rebuilt), ((), False, original)):
+            current = apply_local_edits_to_scene(current, edits, cavity_mode=cavity)
+            np.testing.assert_array_equal(current.stars.positions, expected.stars.positions)
+            np.testing.assert_array_equal(current.stars.radii, expected.stars.radii)
+            np.testing.assert_array_equal(current.sprites.positions, expected.sprites.positions)
+            np.testing.assert_array_equal(current.sprites.half_sizes, expected.sprites.half_sizes)
+            assert current.sprites.atlas_rgb is original.sprites.atlas_rgb
+
+
+def test_static_and_live_preview_cap_portrait_long_edge(sample_layers, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    scene = prepare_volume_scene(VolumeSceneConfig(sample_layers[0], use_gaia=False))
+    camera = CameraExportConfig(duration_sec=1, fps=5, output_width=1920, aspect_preset="custom:1:100")
+
+    @contextmanager
+    def renderer(scene, stars, width, height, **kwargs):
+        assert (width, height) == (10, 960)
+        yield SimpleNamespace(render_frame=lambda *args: np.zeros((height, width, 3), np.uint8)), None
+
+    monkeypatch.setattr(pipeline, "preview_renderer", renderer)
+    still = render_single_preview_frame(scene, camera, 0.5)
+    frames, _ = pipeline.render_preview_sequence(scene, camera, preview_width=960, max_frames=2)
+    assert still.shape == frames[0].shape == (960, 10, 3)
+
+
 def test_offscreen_workbench_layers_and_auxiliary_views(sample_layers, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QEventLoop, QMimeData, QPoint, QPointF, Qt, QTimer, QUrl

@@ -7,7 +7,6 @@ from pathlib import Path
 from queue import Empty, Queue
 import re
 import shutil
-import subprocess
 import sys
 from threading import Thread
 import time
@@ -19,8 +18,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from deepspace3d.pipeline import CameraExportConfig, VolumeSceneConfig, prepare_volume_scene
-from deepspace3d.presets import PostProcessConfig
+from deepspace3d.presets import PostProcessConfig, apply_post_process
 from deepspace3d.web_export import WebExportConfig, export_web_bundle
+from web_browser import headless_browser
 
 FILES = {"scene.json", "index.html", "viewer.js", "stars.bin", "underlay.webp", "foreground.webp",
          "foreground_alpha.png", "dust.png", "geometry.png", "sprites.webp", "EMBED_README.txt"}
@@ -57,7 +57,8 @@ def test_assets_reconstruct_geometry_photometry_and_stars(scene, tmp_path):
     assert data["home_z"] == pytest.approx(1/np.tan(np.deg2rad(data["fov_y_deg"]/2)))
     assert data["overscan"] > 0
     assert data["post_process"] == dict(exposure=1.23, contrast=.93, saturation=.8, temperature=-.4,
-                                        closeup_sharpen=0.0, micro_filament=0.0)
+                                        closeup_sharpen=0.0, micro_filament=0.0, dof_strength=0.0)
+    assert data["focus_xy"] == list(scene.auto_focus_xy) and not data["moving_focus"]
     poses = np.array(data["tour_poses"])
     assert 2 < len(poses) <= 121 and poses[0, 0] == 0 and poses[-1, 0] == 1
     assert np.all(np.diff(poses[:, 0]) > 0) and np.ptp(poses[:, 3]) > 0
@@ -89,6 +90,19 @@ def test_assets_reconstruct_geometry_photometry_and_stars(scene, tmp_path):
     assert 'src="viewer.js"' in index and 'getContext("webgl2"' in viewer
     assert "#version 300 es" in viewer and not re.search(r"(?:https?:)?//[\w.-]+\.[a-z]+", index+viewer)
     assert "<iframe" in readme and "python -m http.server" in readme
+
+
+@pytest.mark.parametrize("tour", [True, False])
+def test_multi_focus_metadata(scene, tmp_path, tour):
+    camera = CameraExportConfig(camera_mode="multi_focus", focus_points=((-0.5, 0.2), (0.4, -0.3)),
+                                post_process=PostProcessConfig(dof_strength=0.63))
+    export_web_bundle(scene, camera, tmp_path, WebExportConfig(include_auto_tour=tour))
+    data = json.loads((tmp_path / "scene.json").read_text("utf-8"))
+    assert data["post_process"]["dof_strength"] == 0.63
+    assert data["moving_focus"] and data["focus_xy"] == [-0.5, 0.2]
+    assert bool(data["tour_poses"]) == tour
+    if tour:
+        assert np.ptp(np.asarray(data["tour_poses"])[:, 4]) > 0.1
 
 
 def test_retry_without_sprites_or_tour(scene, tmp_path):
@@ -195,6 +209,16 @@ proto.drawArrays=function(...args) {
     if(phase>=3) return;
     const pixels=new Uint8Array(192*128*4), samples=[];
     this.readPixels(0,0,192,128,this.RGBA,this.UNSIGNED_BYTE,pixels);
+    if (this.getParameter(this.FRAMEBUFFER_BINDING)) {
+        if (!phase) this.sharp=Array.from(pixels);
+        return;
+    }
+    if (this.sharp) {
+        if (!phase) this.blurred=Array.from(pixels);
+        const program=this.getParameter(this.CURRENT_PROGRAM);
+        const uv=this.getUniform(program,this.getUniformLocation(program,"focusUV"));
+        (this.foci??=[]).push(Array.from(uv));
+    }
     for(let y=8;y<128;y+=16) for(let x=8;x<192;x+=16) {
         const start=4*((127-y)*192+x);
         samples.push(...pixels.slice(start,start+3));
@@ -215,6 +239,7 @@ proto.drawArrays=function(...args) {
     } else {
         phase++;
         send({first:this.first,moved:this.moved,last:samples,floatTarget,
+              sharp:this.sharp,blurred:this.blurred,foci:this.foci,
               tour:this.startedInTour,free:this.tookOver});
     }
 };
@@ -228,15 +253,18 @@ document.addEventListener("DOMContentLoaded",()=>{
 """
 
 
-@pytest.mark.parametrize("fallback", [False, True], ids=["desktop-hdr", "small-screen-rgba8"])
-def test_browser_draw_and_takeover(scene, tmp_path, fallback):
+@pytest.mark.parametrize(("fallback", "dof"), [(False, False), (True, False), (False, True), (True, True)],
+                         ids=["desktop-hdr", "small-screen-rgba8", "desktop-dof", "small-screen-dof"])
+def test_browser_draw_and_takeover(scene, tmp_path, fallback, dof):
     browser = next((str(p) for p in [Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"),
                                      Path("C:/Program Files/Google/Chrome/Application/chrome.exe")] if p.is_file()),
                    shutil.which("chromium") or shutil.which("google-chrome"))
     if not browser:
         pytest.skip("未安装 Chromium 浏览器")
     bundle = tmp_path / "bundle"
-    export_web_bundle(scene, CameraExportConfig(), bundle)
+    focus_xy = (-0.5, 0.21875)  # The bright star at (64, 50), away from center.
+    grade = PostProcessConfig(dof_strength=float(dof))
+    export_web_bundle(scene, CameraExportConfig(focus_xy=focus_xy, post_process=grade), bundle)
     results = Queue()
     probe = _PROBE
     if fallback:
@@ -272,15 +300,15 @@ def test_browser_draw_and_takeover(scene, tmp_path, fallback):
                 "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
                 "--force-device-scale-factor=1", "--window-size="+("480,640" if fallback else "960,640"),
                 f"--user-data-dir={tmp_path / 'browser'}", f"http://127.0.0.1:{server.server_port}/"]
-        with subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
-            try:
-                result = results.get(timeout=45)
-            except Empty:
-                pytest.fail(f"浏览器未返回首帧或交互帧，退出码 {process.poll()}")
-            finally:
-                process.terminate()
-                server.shutdown()
-                thread.join()
+        try:
+            with headless_browser(args) as process:
+                try:
+                    result = results.get(timeout=45)
+                except Empty:
+                    pytest.fail(f"浏览器未返回首帧或交互帧，退出码 {process.poll()}")
+        finally:
+            server.shutdown()
+            thread.join()
     assert "error" not in result, result
     assert result["tour"] and result["free"]
     assert result["floatTarget"] == (not fallback)
@@ -288,3 +316,17 @@ def test_browser_draw_and_takeover(scene, tmp_path, fallback):
     ref = scene.reference_preview[8::16,8::16]
     assert np.abs(frame-ref).mean() < (7 if fallback else 4)
     assert result["moved"] != result["first"] and result["last"] == result["first"]
+    if not dof:
+        assert "sharp" not in result  # No intermediate pass when disabled.
+        return
+    first, moved, reset = result["foci"]
+    np.testing.assert_allclose(first, [64/192, 1-50/128], atol=1e-5)
+    np.testing.assert_allclose(reset, first, atol=1e-5)
+    assert moved[0] < first[0] and moved[1] > first[1]
+    sharp, blurred = (np.asarray(result[k], np.uint8).reshape(128, 192, 4)[::-1, :, :3]
+                      for k in ("sharp", "blurred"))
+    reference = apply_post_process(sharp, grade, focus_uv=(64/192, 50/128))
+    difference = np.abs(blurred.astype(float) - sharp)
+    assert difference[43:57, 57:71].max() <= 1
+    assert difference[66:78, 108:120].max() > 5
+    assert np.abs(blurred.astype(float) - reference).mean() < 0.8

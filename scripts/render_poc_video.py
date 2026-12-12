@@ -50,13 +50,16 @@ from deepspace3d.pipeline import (
     _MAX_VOLUME_WORKING_EDGE,
     _add_share_video,
     _build_camera_path,
+    _check_output_directory,
     _crop_reference,
     _reconstruct_hd_cloud,
     _reconstruct_volume,
     _render_volume_video,
     _rgb8,
+    _save_png,
     _scale_wcs,
 )
+from deepspace3d.project_io import atomic_write_json
 from deepspace3d.video_export import _crop_fractions, _even_pixels
 
 _LUMA_BT709 = np.array([[0.2126, 0.7152, 0.0722]], dtype=np.float32)
@@ -237,11 +240,11 @@ def _render_video(
 
                 for key_index, name in key_frames:
                     if index == key_index:
-                        Image.fromarray(frame).save(out_dir / name)
+                        _save_png(out_dir / name, Image.fromarray(frame))
                 if stars is not None and sample_name.casefold() == "ngc7000" and index == peak_index:
                     # Keep native video pixels around the bottom-right Cygnus Wall.
                     crop = frame[round(0.53 * height):, round(0.57 * width):]
-                    Image.fromarray(crop).save(out_dir / f"cygnus_wall_crop_f{index:03d}.png")
+                    _save_png(out_dir / f"cygnus_wall_crop_f{index:03d}.png", Image.fromarray(crop))
                 if index == 0:
                     first_frame = frame
 
@@ -387,8 +390,10 @@ def main() -> None:
 
     sample = (ROOT / args.sample).resolve()
     out_dir = (ROOT / args.out).resolve()
-    if out_dir.is_relative_to(sample) or out_dir.is_relative_to((ROOT / "datasets/samples").resolve()):
-        parser.error("--out must be outside the read-only sample directories")
+    try:
+        _check_output_directory(out_dir, sample)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     image_set, reference, size = _prepare_scene(sample, args)
     aspect = size[0] / size[1]
@@ -479,7 +484,7 @@ def main() -> None:
             ("stars_only.png", layers.stars_rgb),
             ("bg_inpainted.png", volume.bg_filled_starless),
         ):
-            Image.fromarray(_rgb8(rgb)).save(out_dir / name)
+            _save_png(out_dir / name, Image.fromarray(_rgb8(rgb)))
     else:
         depth_source = image_set.starless if image_set.starless is not None else image_set.composite
         maps = estimate_nebula_depth_and_thickness(depth_source, NebulaDepthConfig(preset=args.preset or "auto"))
@@ -497,7 +502,7 @@ def main() -> None:
         reference = _crop_reference(reference, source_aspect, size)
         path = _crop_camera_path(path, _crop_fractions(source_aspect, aspect)[1])
     if not volumetric:
-        Image.fromarray(reference).save(out_dir / "reference_original.png")
+        _save_png(out_dir / "reference_original.png", Image.fromarray(reference))
     metrics = _render_video(out_dir, image_set.name, reference, cloud, path, stars)
     if volumetric:
         metrics["input_resolution"] = f"{image_set.width}x{image_set.height}"
@@ -506,7 +511,7 @@ def main() -> None:
 
 def _write_metrics(out_dir: Path, metrics: dict[str, object]) -> None:
     report = json.dumps(metrics, indent=2, allow_nan=False)
-    (out_dir / "metrics.json").write_text(report + "\n", encoding="utf-8")
+    atomic_write_json(out_dir / "metrics.json", metrics)
     print(report, flush=True)
 
 

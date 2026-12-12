@@ -42,7 +42,8 @@ def _published(relative: Path) -> bool:
         return re.fullmatch(r"[a-f0-9]{64}-[0-9]+(?:\.wcs|-[a-f0-9]{16}\.wcs\.failed)", name) is not None
     if group in {"starnet", "hd_cloud", "hd-cloud"}:
         return re.fullmatch(r"[a-f0-9]{64}\.(?:npz|tif|png)", name) is not None
-    return group == "autosave" and name == "last_session.ds3d.json"
+    # Autosaved sessions may be the only copy of a user's edits.
+    return False
 
 
 def _redirected(info: os.stat_result) -> bool:
@@ -132,7 +133,10 @@ def clean_reproducible_cache(cache_root: Path = CACHE_ROOT, *, target_bytes: int
     retained = Counter()
     candidates = []
     for path, info in _entries(root, retained):
-        if not _published(path.relative_to(root)):
+        relative = path.relative_to(root)
+        if relative.parts[0] == "autosave":
+            retained["自动保存的工程"] += 1
+        elif not _published(relative):
             retained["未识别或临时文件"] += 1
         elif any(path.is_relative_to(p) for p in active):
             retained["正在使用"] += 1

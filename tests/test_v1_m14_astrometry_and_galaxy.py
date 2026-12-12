@@ -163,6 +163,21 @@ def test_timeout_cached_but_setup_error_retried(tmp_path, monkeypatch, solver):
     monkeypatch.setattr(astro, "_run_astap", lambda *args: pytest.fail("expected a timeout cache hit"))
     assert astro.solve_image_wcs(path, cache_dir=solver) is None
 
+    marker = next(solver.glob("*.wcs.failed"))
+    after_cooldown = marker.stat().st_mtime + astro._ASTAP_TIMEOUT_TTL_SEC
+    monkeypatch.setattr(astro, "time", lambda: after_cooldown)
+    calls = []
+
+    def recovered(command, cwd, timeout, cancel_event):
+        calls.append(command)
+        tangent_wcs().to_header().tofile(cwd / "image.wcs")
+        return 0, b""
+
+    monkeypatch.setattr(astro, "_run_astap", recovered)
+    result = astro.solve_image_wcs(path, cache_dir=tmp_path / "fresh", read_cache_dirs=(solver,))
+    assert result is not None and len(calls) == 1
+    assert marker.is_file()  # A read-only cache is never modified.
+
 
 def test_cancel_reaps_child_and_stops_build_before_separation(tmp_path, solver, monkeypatch):
     path = tmp_path / "ic410.jpg"

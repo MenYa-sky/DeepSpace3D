@@ -103,7 +103,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         command.add_argument("--camera", choices=(*templates, "cinematic", "interstellar"), default="elliptical")
         command.add_argument("--dolly", type=float, default=0.46)
-        command.add_argument("--orbit-deg", type=float, help="Default 14°, 360° for turntable, 90° for starship_voyage")
+        command.add_argument("--orbit-deg", type=float, help="Default 14°, 360° for turntable, "
+                            "15–60° for starship_voyage (default 45° for galaxies, 32° otherwise)")
         command.add_argument("--focus-b", type=_parse_focus, metavar="auto|x,y",
                              help="Secondary focus for dual_focus in the same nominal-plane coordinates")
         command.add_argument("--duration", type=float, default=10.0)

@@ -30,7 +30,8 @@ from ..cache_manager import CACHE_ROOT, cache_usage, clean_reproducible_cache
 from ..user_presets import UserPresets
 from ..batch_queue import BatchJobResult, load_batch_state, run_batch_projects
 from ..camera_paths import (
-    MAX_FOCUS_BOW, STARSHIP_ORBIT_RANGE, STARSHIP_SWEEP_DEG, default_focus_bows, resolve_focus_points, sample_focus_arc,
+    MAX_FOCUS_BOW, STARSHIP_ORBIT_RANGE, STARSHIP_SWEEP_DEG, default_focus_bows, default_starship_orbit_deg,
+    resolve_focus_points, sample_focus_arc,
 )
 from ..channel_compose import CHANNELS, CHANNEL_EXTENSIONS, compose_channels, save_composite
 from ..hardware import detect_hardware_profile, recommend_settings
@@ -40,7 +41,7 @@ from ..io_loader import _SUPPORTED_EXTS, load_image_rgb_float32
 from ..nebula_depth import LocalEdit
 from ..pipeline import (
     CameraExportConfig, PreparedVolumeScene, Progress, VolumeSceneConfig,
-    _DEFAULT_PREVIEW_EDGE, _MAX_VOLUME_WORKING_EDGE, _camera_stars, _check_video_output_dir, _render_preview_with_pose, _rgb8,
+    _DEFAULT_PREVIEW_EDGE, _MAX_VOLUME_WORKING_EDGE, _camera_stars, _check_export_files, _render_preview_with_pose, _rgb8,
     _volume_source_paths, apply_local_edits_to_scene, preview_renderer,
     export_scene_video, inspect_scene_quality, prepare_volume_scene, render_camera_route, render_auxiliary_view, render_preview_sequence,
 )
@@ -471,7 +472,7 @@ class _TuningSnapshot:
     camera_config: CameraExportConfig
     view: int
     timeline_fraction: float
-    angles: dict[str, int]
+    angles: dict[str, float | None]
     preset: str
     scene: PreparedVolumeScene | None = None
     preview: tuple[np.ndarray, CameraPose | None] | None = None
@@ -567,9 +568,9 @@ class DeepSpaceWorkbench(QMainWindow):
         self._job: _Job | None = None
         self._receive_result: Callable[[object], None] | None = None
         self._closing = False
-        self._angle_mode = "arc"
-        self._angles = {
-            "arc": round(TARGET_PROFILES["emission"].orbit_deg),
+        self._dolly_fraction = TARGET_PROFILES["emission"].dolly_fraction
+        self._angles: dict[str, float | None] = {
+            "arc": TARGET_PROFILES["emission"].orbit_deg,
             "starship_voyage": STARSHIP_SWEEP_DEG,
         }
 
@@ -787,8 +788,7 @@ class DeepSpaceWorkbench(QMainWindow):
             self.statusBar().showMessage(f"已释放 {result.freed_bytes / 1e6:.2f} MB")
             self.cache_label.setToolTip(self.cache_label.toolTip() + "\n" + "、".join(result.retained))
 
-        active = (self._cache_root / "autosave",) if self.sample_path else ()
-        self._start_job(lambda _: clean_reproducible_cache(self._cache_root, active_paths=active),
+        self._start_job(lambda _: clean_reproducible_cache(self._cache_root),
                         finished, "清理可再生缓存")
 
     def _project_toolbar(self) -> QWidget:
@@ -1208,19 +1208,15 @@ class DeepSpaceWorkbench(QMainWindow):
             ("轻柔呼吸视差 (breathe)", "breathe"),
             ("多点巡航 (multi_focus)", "multi_focus"),
         ], selected=1)
-        default = TARGET_PROFILES["emission"]
-        self.dolly = _slider(15, 60, round(default.dolly_fraction * 100))
-        self.orbit = _slider(0, 30, round(default.orbit_deg))
+        self.dolly = _slider(0, 60, 0)
+        self.orbit = _slider(0, 30, 0)
         self.duration = _slider(0, len(_DURATIONS) - 1, 1)
         self.dolly.setAccessibleName("推进深度")
         self.orbit.setAccessibleName("弧线角度")
         self.duration.setAccessibleName("时长")
-        dolly_value = QLabel(f"{self.dolly.value() / 100:.2f}")
-        orbit_value, self.duration_value = QLabel(f"{self.orbit.value()}°"), QLabel("10s")
-        self.dolly.valueChanged.connect(lambda value: dolly_value.setText(f"{value / 100:.2f}"))
-        self.orbit.valueChanged.connect(lambda value: orbit_value.setText(f"{value}°"))
-        self.dolly.valueChanged.connect(lambda _: self._stop_live_preview())
-        self.orbit.valueChanged.connect(lambda _: self._stop_live_preview())
+        self.dolly_value, self.orbit_value, self.duration_value = QLabel(), QLabel(), QLabel("10s")
+        self.dolly.valueChanged.connect(self._dolly_changed)
+        self.orbit.valueChanged.connect(self._orbit_changed)
         self.duration.valueChanged.connect(self._update_timeline_duration)
         self.camera_mode.currentIndexChanged.connect(self._camera_mode_changed)
         self.reset_focus_button = QPushButton("重置自动焦点")
@@ -1228,8 +1224,9 @@ class DeepSpaceWorkbench(QMainWindow):
         self.focus_hint = QLabel("点击预览图设置焦点")
         self.focus_hint.setObjectName("muted")
         camera.addRow("运镜", self.camera_mode)
-        camera.addRow("推进深度", _slider_row(self.dolly, dolly_value))
-        camera.addRow("弧线角度", _slider_row(self.orbit, orbit_value))
+        camera.addRow("推进深度", _slider_row(self.dolly, self.dolly_value))
+        camera.addRow("弧线角度", _slider_row(self.orbit, self.orbit_value))
+        self._sync_motion_sliders()
         camera.addRow("时长", _slider_row(self.duration, self.duration_value))
         self.aspect_preset = _combo(list(zip(
             ("原图比例", "16:9 横屏", "9:16 竖屏", "1:1 方形", "21:9 (超宽银幕)"), ASPECT_PRESETS, strict=True,
@@ -1485,13 +1482,13 @@ class DeepSpaceWorkbench(QMainWindow):
         for widget in (self.volume_mode, self.grid_quality):
             self.build_form.setRowVisible(widget, not hd)
         self.use_gaia.setText("启用 ASTAP、Gaia DR3 与 Hipparcos" if hd else "启用 ASTAP 与 Gaia DR3")
-        self._sync_orbit_slider()
         self._build_settings_changed()
 
     def _camera_config(self) -> CameraExportConfig:
         return CameraExportConfig(
-            camera_mode=self.camera_mode.currentData(), dolly_fraction=self.dolly.value() / 100,
-            orbit_deg=self.orbit.value(), focus_xy=self._manual_focus, duration_sec=self._durations[self.duration.value()],
+            camera_mode=self.camera_mode.currentData(), dolly_fraction=self._dolly_fraction,
+            orbit_deg=self._angles[self._angle_mode], focus_xy=self._manual_focus,
+            duration_sec=self._durations[self.duration.value()],
             fps=self._fps, output_width=self.output_width.currentData(), out_dir=self._output_dir,
             aspect_preset=self._aspect_value(), focus_points=self._focus_points,
             focus_arc_bows=self._focus_arc_bows,
@@ -1537,9 +1534,7 @@ class DeepSpaceWorkbench(QMainWindow):
         self.depth_range.setValue(round(preset.depth_range * 100))
         self.cloud_thickness.setValue(round(preset.cloud_thickness * 100))
         _select_data(self.depth_samples, preset.depth_samples)
-        self._select_camera_mode(preset.camera_mode)
-        self.dolly.setValue(round(preset.dolly_fraction * 100))
-        self.orbit.setValue(round(preset.orbit_deg))
+        self._set_camera_motion(preset.camera_mode, preset.dolly_fraction, preset.orbit_deg)
         self._set_duration(preset.duration_sec)
         self._camera_preview = None
         self._refresh_canvas()
@@ -1557,6 +1552,8 @@ class DeepSpaceWorkbench(QMainWindow):
         self.target_badge.setText(auto_text.replace("（", "：").rstrip("）") if target == "auto"
                                   else f"手动：{TARGET_PROFILES[target].label}")
         effective = detected if target == "auto" else target
+        if self._angles[self._angle_mode] is None:
+            self._sync_motion_sliders()
         default_text = f"{TARGET_PROFILES[effective].label}默认" if effective else "当前天体默认"
         self.preset_combo.setItemText(self.preset_combo.findData("target_default"), default_text)
         return effective
@@ -1790,18 +1787,50 @@ class DeepSpaceWorkbench(QMainWindow):
         index = self.camera_mode.findData(mode)
         self.camera_mode.setCurrentIndex(index if index >= 0 else self.camera_mode.findData("elliptical"))
 
-    def _sync_orbit_slider(self) -> None:
-        mode = "starship_voyage" if self.camera_mode.currentData() == "starship_voyage" else "arc"
-        if mode != self._angle_mode:
-            self._angles[self._angle_mode] = self.orbit.value()
-            self._angle_mode = mode
+    @property
+    def _angle_mode(self) -> str:
+        return "starship_voyage" if self.camera_mode.currentData() == "starship_voyage" else "arc"
+
+    def _set_camera_motion(self, mode: str, dolly: float, angle: float | None) -> None:
+        self._select_camera_mode(mode)
+        self._dolly_fraction = dolly
+        self._angles[self._angle_mode] = angle
+        self._sync_motion_sliders()
+        self._schedule_autosave()
+
+    def _dolly_changed(self, value: int) -> None:
+        self._dolly_fraction = value / 100
+        self._sync_motion_sliders()
+        self._stop_live_preview()
+
+    def _orbit_changed(self, value: int) -> None:
+        self._angles[self._angle_mode] = value
+        self._sync_motion_sliders()
+        self._stop_live_preview()
+
+    def _sync_motion_sliders(self) -> None:
+        # Integer slider positions approximate the project values until the user edits that control.
+        mode = self._angle_mode
+        angle = self._angles[mode]
+        target = self.target_type.currentData()
+        if target == "auto":
+            target = self._detected_target or "auto"
+        degrees = default_starship_orbit_deg(target) if angle is None else angle
+        with QSignalBlocker(self.dolly), QSignalBlocker(self.orbit):
+            self.dolly.setValue(round(self._dolly_fraction * 100))
             self.orbit.setRange(*(STARSHIP_ORBIT_RANGE if mode == "starship_voyage" else (0, 30)))
-            self.orbit.setValue(self._angles[mode])
+            self.orbit.setValue(round(degrees))
+        dolly = self._dolly_fraction
+        self.dolly_value.setText(f"{dolly:.2f}" if dolly == self.dolly.value() / 100 else f"{dolly:g}")
+        self.orbit_value.setText(("自动 " if angle is None else "") + f"{degrees:g}°")
+        for label, value in ((self.dolly_value, dolly), (self.orbit_value, degrees)):
+            label.setFixedWidth(max(49, label.sizeHint().width()))
+            label.setToolTip(str(value))
 
     def _camera_mode_changed(self) -> None:
         self._stop_live_preview()
         mode = self.camera_mode.currentData()
-        self._sync_orbit_slider()
+        self._sync_motion_sliders()
         multi = mode == "multi_focus"
         starship = mode == "starship_voyage"
         self.dolly.setEnabled(not starship)
@@ -1858,7 +1887,9 @@ class DeepSpaceWorkbench(QMainWindow):
         scene, camera = state.scene_config, state.camera_config
         self._source_loaded(scene.sample_path, rgb, apply_profile=False)
         self._restore_scene_settings(scene)
-        self._durations = _DURATIONS
+        with QSignalBlocker(self.duration):
+            self._durations = _DURATIONS
+            self.duration.setMaximum(len(_DURATIONS) - 1)
         self._restore_camera_settings(camera)
         if path.parent == self._cache_root / "autosave":
             self._project_path = None
@@ -1889,10 +1920,7 @@ class DeepSpaceWorkbench(QMainWindow):
         self.use_gaia.setChecked(scene.use_gaia)
 
     def _restore_camera_settings(self, camera: CameraExportConfig) -> None:
-        self._select_camera_mode(camera.camera_mode)
-        self.dolly.setValue(round(camera.dolly_fraction * 100))
-        angle = round(STARSHIP_SWEEP_DEG if camera.orbit_deg is None else camera.orbit_deg)
-        self.orbit.setValue(angle)
+        self._set_camera_motion(camera.camera_mode, camera.dolly_fraction, camera.orbit_deg)
         self._manual_focus = camera.focus_xy
         self._focus_arc_bows = camera.focus_arc_bows
         points = camera.focus_points
@@ -2471,11 +2499,10 @@ class DeepSpaceWorkbench(QMainWindow):
         )
         if not selected or self._explore_camera is None:
             return
-        path = Path(selected if selected.lower().endswith(".png") else selected + ".png").resolve()
+        path = Path(selected if selected.lower().endswith(".png") else selected + ".png")
         try:
-            _check_video_output_dir(self.scene, path.parent)
-            if path in self.scene._input_paths or (path.exists() and path.stat().st_nlink > 1):
-                raise ValueError("截图不能覆盖输入素材或链接文件")
+            path = path.parent.resolve() / path.name
+            _check_export_files(self.scene, path.parent, (path.name,))
             size = self._explore_size(max(1920, self.output_width.currentData()))
             with preview_renderer(self.scene, self._explore_stars, *size, lightweight=False,
                                   post_process=self._post_process()) as (renderer, config):
