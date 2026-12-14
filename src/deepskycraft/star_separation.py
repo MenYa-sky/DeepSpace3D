@@ -6,7 +6,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 import math
 from numbers import Integral
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,6 +16,7 @@ import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
+from ._env import setting
 from .astro_catalog import (
     ESTIMATED_DEPTH_CONFIDENCE,
     ESTIMATED_DEPTH_SOURCE,
@@ -197,7 +197,7 @@ def extract_star_sprite_atlas(
 
 
 def find_starnet_cli(explicit_path: str | Path | None = None) -> Path | None:
-    for candidate in (explicit_path, os.environ.get("DEEPSPACE3D_STARNET_CLI")):
+    for candidate in (explicit_path, setting("STARNET_CLI")):
         if candidate and Path(candidate).expanduser().is_file():
             return Path(candidate).expanduser().resolve()
     for name in ("starnet++", "starnet2"):

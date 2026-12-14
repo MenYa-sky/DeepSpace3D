@@ -10,12 +10,18 @@ import numpy as np
 from scipy.interpolate import BPoly
 
 from .contracts import CameraPath, CameraPose, default_camera_z, look_at
+from .cloud_drift import DRIFT_Z
+from .reveal_path import plan_reveal
 from .multiplane_nebula import _LAYER_DEPTHS, _RELIEF_AMPLITUDES
 
 
+REVEAL_CAMERAS = ("cloud_reveal", "cloud_immersion")
+CLOUD_CAMERAS = ("cloud_drift", "cloud_volume", *REVEAL_CAMERAS)
 CAMERA_TEMPLATES = (
     "elliptical", "push_in", "s_glide", "dual_focus", "breathe", "multi_focus", "turntable", "starship_voyage",
+    *CLOUD_CAMERAS,
 )
+DESKTOP_CAMERAS = ("starship_voyage", *CLOUD_CAMERAS)
 STARSHIP_ORBIT_RANGE = (15, 60)
 STARSHIP_SWEEP_DEG = 35.0
 STARSHIP_APPROACH_END = 0.45
@@ -135,6 +141,20 @@ def build_camera_template(
         raise ValueError(f"Unknown camera template: {template!r}")
     if not 0.0 < framing_scale <= 1.0:
         raise ValueError("framing_scale must be in (0, 1]")
+    if template in REVEAL_CAMERAS:
+        # Scene-free callers can inspect the lens and the nominal envelope.
+        # The scene pipeline supplies the actual occluding medium.
+        return plan_reveal(
+            None, num_frames=num_frames, fps=fps, fov_y_deg=fov_y_deg, aspect=aspect,
+            photo_aspect=photo_aspect or aspect, framing_scale=framing_scale, dolly_fraction=dolly_fraction,
+            orbit_deg=orbit_x_deg, focus_xy=focus_xy,
+        ).path
+    if template in CLOUD_CAMERAS:
+        return build_cloud_drift_path(
+            num_frames=num_frames, fps=fps, fov_y_deg=fov_y_deg, focus_xy=focus_xy,
+            aspect=aspect, photo_aspect=photo_aspect or aspect, framing_scale=framing_scale,
+            dolly_fraction=dolly_fraction, orbit_deg=orbit_x_deg,
+        )
     if template == "starship_voyage":
         path = build_starship_voyage_path(
             num_frames=num_frames, fps=fps, fov_y_deg=fov_y_deg, focus_xy=focus_xy,
@@ -162,6 +182,75 @@ def build_camera_template(
         photo_aspect=photo_aspect, framing_scale=framing_scale, focus_points=focus_points,
         focus_aspect=focus_aspect, focus_arc_bows=focus_arc_bows,
     )
+
+
+def build_cloud_drift_path(
+    *, num_frames: int, fps: int, fov_y_deg: float, focus_xy: tuple[float, float],
+    aspect: float, photo_aspect: float, framing_scale: float, dolly_fraction: float, orbit_deg: float,
+    direction: tuple[float, float] = (1., 0.), focus_z: float = 0.,
+) -> CameraPath:
+    """Establish, approach, cross the selected rim and settle. Fixed lens, one way."""
+    if num_frames < 2 or fps < 1 or not 0 <= dolly_fraction <= 1:
+        raise ValueError("Cloud drift needs two frames, positive FPS and dolly in [0, 1]")
+    if not all(math.isfinite(v) for v in (*focus_xy, *direction, focus_z, orbit_deg)):
+        raise ValueError("Cloud drift focus and motion must be finite")
+    home = default_camera_z(fov_y_deg)
+    if home <= DRIFT_Z[1] or not (0 < aspect < math.inf and 0 < photo_aspect < math.inf and 0 < framing_scale <= 1):
+        raise ValueError("Invalid cloud drift camera geometry")
+    fov = fov_y_deg if framing_scale == 1 else _framing_fov(home, framing_scale)
+    first = CameraPose((0., 0., home), (0., 0., 0.), fov_y_deg=fov)
+    limit = 0.82 * (home - DRIFT_Z[1])
+    reach = home * dolly_fraction
+    if reach > 0.8 * limit:
+        # Ease into the near-wall clearance instead of giving the top end
+        # of the depth slider several identical camera paths.
+        reach = limit - 0.2 * limit * math.exp(-(reach - 0.8 * limit) / (0.2 * limit))
+    # Start on the exact observed ray. Move gently toward the subject before
+    # traversing it. Rotation about the off-axis pivot preserves its framing.
+    pivot = np.array([*(v * (1 - focus_z / home) for v in focus_xy), focus_z])
+    approach = np.array([*(v * 1.52 / home for v in focus_xy), -1.]) * reach
+    phase = np.linspace(0., 1., num_frames)
+    # A deep take needs room to pass the foreground *during* the reveal.
+    # Blend smoothly from the short approach to a sustained forward arc.
+    # Keep the earlier trajectory unchanged for modest pushes.
+    depth = _ease_between(dolly_fraction, 0.35, 0.55)
+    approach_t = np.array([_ease_between(t, 0., 0.43) for t in phase])
+    through_t = np.array([_ease_between(t, 0., 0.96) for t in phase])
+    travel = approach_t + 0.60 * depth * (through_t - approach_t)
+    cross = np.array([_ease_between(t, 0.235, 0.98) for t in phase])
+    sweep = travel * (0.88 * cross - 0.32)
+    sweep += depth * (0.08 * travel * cross - 0.16 * (approach_t - travel) * (1 - cross))
+    angle = np.radians(np.clip(orbit_deg, -30., 30.)) * sweep
+    # One global limit for the whole take. No per-frame clamps or lens pumping.
+    extent = (1 - DRIFT_Z[0] / home) * (1.0 + 1e-6)
+    half_w = max(photo_aspect, aspect * framing_scale) * extent
+    low, high = (-half_w, -extent, DRIFT_Z[0]), (half_w, extent, DRIFT_Z[1])
+
+    def candidate(scale: float) -> list[CameraPose]:
+        eye = np.array(first.eye) + travel[:, None] * approach * (scale, scale, 1.)
+        az, el = (angle * scale * v for v in direction)
+        ca, sa, ce, se = np.cos(az), np.sin(az), np.cos(el), np.sin(el)
+        right = np.column_stack((ca, np.zeros_like(ca), -sa))
+        up = np.column_stack((-sa * se, ce, -ca * se))
+        back = np.column_stack((sa * ce, se, ca * ce))
+        x, y, z = np.split(eye - pivot, 3, axis=1)
+        eye = pivot + x * right + y * up + z * back
+        aim = eye - back * eye[:, 2:3] / back[:, 2:3]
+        return [first, *(CameraPose(tuple(e), tuple(a), up=tuple(u), fov_y_deg=fov)
+                         for e, a, u in zip(eye[1:], aim[1:], up[1:]))]
+
+    poses = candidate(1.)
+    if not _poses_within_frustum(poses, aspect, low, high, 0., home):
+        lo, hi = 0., 1.
+        poses = candidate(0.)
+        for _ in range(14):
+            scale = (lo + hi) / 2
+            trial = candidate(scale)
+            if _poses_within_frustum(trial, aspect, low, high, 0., home):
+                lo, poses = scale, trial
+            else:
+                hi = scale
+    return CameraPath(poses, fps)
 
 
 def build_isolated_orbit_path(

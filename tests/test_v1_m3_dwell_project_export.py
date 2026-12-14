@@ -13,15 +13,15 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     ASPECT_PRESETS, CAMERA_TEMPLATES, LocalEdit, ProjectState, build_camera_template,
     default_camera_z, load_project, resolve_output_dimensions, save_project,
 )
-from deepspace3d.camera_paths import pose_stays_within_frustum
-from deepspace3d.pipeline import (
+from deepskycraft.camera_paths import pose_stays_within_frustum
+from deepskycraft.pipeline import (
     CameraExportConfig, VolumeSceneConfig, build_camera_path_for_scene, export_scene_video, prepare_volume_scene,
 )
-from deepspace3d.video_export import VideoWriter, transcode_share_video
+from deepskycraft.video_export import VideoWriter, transcode_share_video
 
 
 def test_dual_focus_glides_through_both_dwells_and_eases_between() -> None:
@@ -133,7 +133,7 @@ def test_vertical_gpu_export_is_inscribed_and_all_templates_remain_safe(tmp_path
     for preset in ASPECT_PRESETS:
         width, height = resolve_output_dimensions(scene.aspect, preset, config.output_width)
         for name in CAMERA_TEMPLATES:
-            if name in ("turntable", "starship_voyage"):
+            if name in ("turntable", "starship_voyage", "cloud_drift", "cloud_volume", "cloud_reveal", "cloud_immersion"):
                 continue
             path, _ = build_camera_path_for_scene(scene, replace(
                 config, camera_mode=name, aspect_preset=preset, duration_sec=4, fps=30,
@@ -184,7 +184,7 @@ def test_offscreen_workbench_reloads_layers_edits_and_framing(tmp_path, monkeypa
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication, QFileDialog
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     photo = _photo()
     source, starless, stars = (tmp_path / name for name in ("原图.png", "无星.png", "恒星.png"))
@@ -194,7 +194,7 @@ def test_offscreen_workbench_reloads_layers_edits_and_framing(tmp_path, monkeypa
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(project.with_suffix("").with_suffix("")), ""))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(project), ""))
     app = QApplication.instance() or QApplication([])
-    workbench, restored = DeepSpaceWorkbench(), DeepSpaceWorkbench()
+    workbench, restored = DeepSkyCraftWorkbench(), DeepSkyCraftWorkbench()
     try:
         workbench._source_loaded(source, photo, starless, stars)
         workbench.use_gaia.setChecked(False)

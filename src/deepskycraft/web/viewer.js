@@ -1116,7 +1116,7 @@ async function start() {
     }
     function updateHUD() {
         const name = active.target?.name ?? scene.sample_name;
-        document.title = name+" · 深空漫游";
+        document.title = name+" · DeepSkyCraft";
         $("name").textContent = name;
         $("tour").disabled = !scene.tour_poses.length;
         for (const [id,button] of buttons) button.setAttribute("aria-current",String(id===active.target.id));

@@ -13,13 +13,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import build_safe_cinematic_path, default_camera_z, estimate_salient_focus, load_sample_dir
-from deepspace3d.camera_paths import pose_stays_within_frustum
-from deepspace3d.pipeline import (
+from deepskycraft import build_safe_cinematic_path, default_camera_z, estimate_salient_focus, load_sample_dir
+from deepskycraft.camera_paths import pose_stays_within_frustum
+from deepskycraft.pipeline import (
     CameraExportConfig, VolumeSceneConfig, build_camera_path_for_scene,
     export_scene_video, prepare_volume_scene, render_single_preview_frame,
 )
-from deepspace3d.star_separation import separate_stars_and_nebula
+from deepskycraft.star_separation import separate_stars_and_nebula
 
 
 def _ridge_photo(height: int, width: int) -> np.ndarray:
@@ -122,7 +122,7 @@ def test_offscreen_workbench_loads_builds_and_picks_focus(tmp_path: Path, monkey
     from PySide6.QtCore import QEventLoop, QPoint, Qt, QTimer
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton
-    from deepspace3d.ui import workbench
+    from deepskycraft.ui import workbench
 
     def wait_for_job(window):
         if job := window._job:
@@ -141,7 +141,7 @@ def test_offscreen_workbench_loads_builds_and_picks_focus(tmp_path: Path, monkey
     _save_photo(sample / "composite.png")
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(sample))
     app = QApplication.instance() or QApplication([])
-    window = workbench.DeepSpaceWorkbench()
+    window = workbench.DeepSkyCraftWorkbench()
     window.show()
     app.processEvents()
     try:
@@ -173,7 +173,7 @@ def test_offscreen_workbench_loads_builds_and_picks_focus(tmp_path: Path, monkey
 
         window.dolly.setValue(53)
         window.orbit.setValue(20)
-        window.duration.setValue(2)
+        window.duration.setValue(window._durations.index(12))
         window.output_width.setCurrentIndex(2)
         window.engine.setCurrentIndex(window.engine.findData("volume_r5"))
         window._select_camera_mode("starship_voyage")

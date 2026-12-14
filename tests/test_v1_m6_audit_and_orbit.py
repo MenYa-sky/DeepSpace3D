@@ -8,9 +8,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from deepspace3d.camera_paths import build_isolated_orbit_path, pose_stays_within_frustum
-from deepspace3d.contracts import CameraPose, default_camera_z
-from deepspace3d import pipeline
+from deepskycraft.camera_paths import build_isolated_orbit_path, pose_stays_within_frustum
+from deepskycraft.contracts import CameraPose, default_camera_z
+from deepskycraft import pipeline
 
 
 @pytest.mark.parametrize("angle", [4, 22, 360])
@@ -45,7 +45,7 @@ def test_isolated_arc_standoff_dwell_and_safe_viewport(angle):
 
 
 def test_isolated_orbit_locks_off_axis_luminous_center_in_3d(tmp_path):
-    from deepspace3d.contracts import look_at
+    from deepskycraft.contracts import look_at
     y, x = np.ogrid[:160, :240]
     bulge = 0.65 * np.exp(-0.5 * (((x - 133) / 24)**2 + ((y - 72) / 14)**2))
     knot = 0.9 * np.exp(-0.5 * (((x - 168) / 2)**2 + ((y - 82) / 2)**2))
@@ -92,14 +92,14 @@ def test_workbench_target_default_and_engine_specific_orbit(tmp_path, monkeypatc
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     photo = Path(r"E:\photo_out\0-深空天体\m33.jpg")
     if not photo.is_file():
         photo = tmp_path / "m33.jpg"
         Image.new("RGB", (144, 96), (18, 20, 22)).save(photo)
     app = QApplication.instance() or QApplication([])
-    window = DeepSpaceWorkbench()
+    window = DeepSkyCraftWorkbench()
     try:
         assert window.target_type.currentText() == "自动识别"
         assert window.preset_combo.currentText() == "当前天体默认"

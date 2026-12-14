@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 from numbers import Integral
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -13,6 +14,10 @@ import numpy as np
 from .contracts import default_camera_z
 from .nebula_depth import LocalEdit, NebulaDepthConfig, _smooth, estimate_nebula_depth_and_thickness
 from .volumetric_nebula import _pull_glow, _smoothstep
+
+if TYPE_CHECKING:
+    from .cloud_drift import DriftField
+    from .local_volume import LocalVolume
 
 
 _OVERSCAN = 0.085  # Fraction of the half image extent added to each edge.
@@ -82,6 +87,8 @@ class HdNebulaCloud:
     edited_depth: np.ndarray
     edited_thickness: np.ndarray
     veil_offset: float = 0.0
+    drift: DriftField | None = None
+    local_volume: LocalVolume | None = None
 
     @property
     def depth_map(self) -> np.ndarray:

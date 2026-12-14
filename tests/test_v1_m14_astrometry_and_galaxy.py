@@ -16,12 +16,12 @@ from PIL import Image
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from deepspace3d import astro_catalog as astro, pipeline
-from deepspace3d.cache_manager import clean_reproducible_cache
-from deepspace3d.contracts import SceneImageSet
-from deepspace3d.hd_cloud import HdCloudConfig, build_hd_nebula_cloud
-from deepspace3d.nebula_depth import NebulaDepthConfig, estimate_nebula_depth_and_thickness
-from deepspace3d.presets import TARGET_PROFILES
+from deepskycraft import astro_catalog as astro, pipeline
+from deepskycraft.cache_manager import clean_reproducible_cache
+from deepskycraft.contracts import SceneImageSet
+from deepskycraft.hd_cloud import HdCloudConfig, build_hd_nebula_cloud
+from deepskycraft.nebula_depth import NebulaDepthConfig, estimate_nebula_depth_and_thickness
+from deepskycraft.presets import TARGET_PROFILES
 
 
 def tangent_wcs():
@@ -258,10 +258,10 @@ def test_galaxy_dust_ridge_and_hii_relief():
 def test_offscreen_build_stages_and_immediate_cancel(tmp_path, monkeypatch, solver):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     app = QApplication.instance() or QApplication([])
-    window = DeepSpaceWorkbench(cache_root=tmp_path)
+    window = DeepSkyCraftWorkbench(cache_root=tmp_path)
     path = tmp_path / "NGC281.png"
     Image.new("RGB", (96, 64), (32, 43, 53)).save(path)
     wcs = tangent_wcs()

@@ -19,7 +19,13 @@ _KINDS = ("reconstruction", "camera")
 
 class UserPresets:
     def __init__(self, path: Path | None = None):
-        self.path = (path or Path.home() / ".deepspace3d" / "user_presets.json").expanduser().resolve()
+        if path is None:
+            home = Path.home()
+            path = home / ".deepskycraft" / "user_presets.json"
+            legacy = home / ".deepspace3d" / "user_presets.json"
+            if not path.exists() and legacy.is_file():
+                path = legacy
+        self.path = path.expanduser().resolve()
         if ".cache" in (part.casefold() for part in self.path.parts):
             raise ValueError("用户预设需要保存在缓存目录之外")
 

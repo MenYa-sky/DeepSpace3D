@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 from .camera_paths import pose_stays_within_frustum
+from .cloud_drift import DRIFT_Z
 from .contracts import CameraPose, default_camera_z
 from .hd_cloud import HdNebulaCloud
 
@@ -12,7 +13,8 @@ from .hd_cloud import HdNebulaCloud
 class FreeExploreCamera:
     def __init__(self, *, aspect: float = 1.5, fov_y_deg: float = 45.0, move_speed: float = 0.65,
                  bounds_min=None, bounds_max=None, ray_aligned_bounds: bool = True,
-                 safe_bounds: bool = True, backing_surface_z: float | None = None):
+                 safe_bounds: bool = True, backing_surface_z: float | None = None,
+                 frustum_margin: float = 0.02):
         self.aspect = aspect
         self.fov_y_deg = fov_y_deg
         self.move_speed = move_speed
@@ -21,6 +23,7 @@ class FreeExploreCamera:
         self.bounds_min = bounds_min if bounds_min is not None else (-1.065 * aspect, -1.065, 0.0)
         self.bounds_max = bounds_max if bounds_max is not None else (1.065 * aspect, 1.065, 0.0)
         self._ray_home = self._home_z if ray_aligned_bounds else None
+        self._margin = frustum_margin * min(1.0, aspect)
         self._backing_z = self.bounds_max[2] if backing_surface_z is None else backing_surface_z
         self.reset()
         self.safe_bounds = safe_bounds
@@ -28,6 +31,19 @@ class FreeExploreCamera:
     @classmethod
     def for_volume(cls, volume) -> FreeExploreCamera:
         hd = isinstance(volume, HdNebulaCloud)
+        if hd and volume.local_volume is not None:
+            # The voxel field ends exactly at the photo frustum. Permit
+            # entry into foreground dust while keeping the gas in view.
+            h = (1 + 1e-6) * (1 - DRIFT_Z[0] / default_camera_z(volume.fov_y_deg))
+            w = h * volume.aspect
+            return cls(aspect=volume.aspect, fov_y_deg=volume.fov_y_deg,
+                       bounds_min=(-w, -h, DRIFT_Z[0]), bounds_max=(w, h, DRIFT_Z[1]),
+                       backing_surface_z=0.15, frustum_margin=0.0)
+        if hd and volume.drift is not None:
+            h = 1.065 * (1 - DRIFT_Z[0] / default_camera_z(volume.fov_y_deg))
+            w = h * volume.aspect
+            return cls(aspect=volume.aspect, fov_y_deg=volume.fov_y_deg,
+                       bounds_min=(-w, -h, DRIFT_Z[0]), bounds_max=(w, h, DRIFT_Z[1]))
         # The central main slice is continuous over the whole photograph. It
         # remains visible inside the dust envelope. Include FP16 upload rounding.
         backing_z = float(volume.main_depth.max()) + 0.002 if hd else None
@@ -60,7 +76,7 @@ class FreeExploreCamera:
         front_z = min(self.bounds_max[2], math.nextafter(pose.eye[2], -math.inf))
         return pose_stays_within_frustum(
             pose, self.aspect, self.bounds_min, (*self.bounds_max[:2], front_z),
-            0.02 * min(1.0, self.aspect), ray_aligned_home_z=self._ray_home,
+            self._margin, ray_aligned_home_z=self._ray_home,
         )
 
     def _forward(self):

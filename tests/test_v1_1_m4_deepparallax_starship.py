@@ -9,15 +9,15 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from deepspace3d import CameraPose, ProjectState, StarField, load_project, save_project
-from deepspace3d.astro_catalog import GaiaSource
-from deepspace3d.camera_paths import STARSHIP_APPROACH_END, STARSHIP_ORBIT_END
-from deepspace3d.contracts import default_camera_z
-from deepspace3d.hd_cloud import HdCloudConfig, _to_optical, build_hd_nebula_cloud
-from deepspace3d.nebula_depth import NebulaDepthConfig, estimate_nebula_depth_and_thickness
-from deepspace3d.pipeline import CameraExportConfig, VolumeSceneConfig, build_camera_path_for_scene, prepare_volume_scene
-from deepspace3d.renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
-from deepspace3d.star_separation import augment_starship_corridor_starfield
+from deepskycraft import CameraPose, ProjectState, StarField, load_project, save_project
+from deepskycraft.astro_catalog import GaiaSource
+from deepskycraft.camera_paths import STARSHIP_APPROACH_END, STARSHIP_ORBIT_END
+from deepskycraft.contracts import default_camera_z
+from deepskycraft.hd_cloud import HdCloudConfig, _to_optical, build_hd_nebula_cloud
+from deepskycraft.nebula_depth import NebulaDepthConfig, estimate_nebula_depth_and_thickness
+from deepskycraft.pipeline import CameraExportConfig, VolumeSceneConfig, build_camera_path_for_scene, prepare_volume_scene
+from deepskycraft.renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
+from deepskycraft.star_separation import augment_starship_corridor_starfield
 
 
 def _nebula():
@@ -164,10 +164,10 @@ def test_workbench_cavity_toggle_rebuilds_the_loaded_scene(tmp_path, monkeypatch
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     app = QApplication.instance() or QApplication([])
-    window = DeepSpaceWorkbench(cache_root=tmp_path / "cache")
+    window = DeepSkyCraftWorkbench(cache_root=tmp_path / "cache")
     try:
         source = tmp_path / "emission.png"
         Image.fromarray(np.rint(255 * _nebula()).astype(np.uint8)).save(source)

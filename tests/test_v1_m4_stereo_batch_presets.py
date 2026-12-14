@@ -13,11 +13,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     BUILTIN_PRESETS, PostProcessConfig, ProjectState, StereoExportConfig, apply_post_process,
     export_anaglyph, export_stereo_sbs, export_wiggle_gif, load_project, run_batch_projects, save_project,
 )
-from deepspace3d.pipeline import (
+from deepskycraft.pipeline import (
     CameraExportConfig, VolumeSceneConfig, prepare_volume_scene, render_single_preview_frame,
 )
 
@@ -173,13 +173,13 @@ def test_offscreen_workbench_presets_snapshots_stereo_and_batch(tmp_path: Path, 
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication, QFileDialog
 
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     source, rgb = photo
     path = save_project(tmp_path / "batch.ds3d.json", _project_state(source, tmp_path / "batch-outputs"))
     monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *_: ([str(path)], ""))
     app = QApplication.instance() or QApplication([])
-    window = DeepSpaceWorkbench()
+    window = DeepSkyCraftWorkbench()
 
     def wait_for_job() -> None:
         assert window._job is not None

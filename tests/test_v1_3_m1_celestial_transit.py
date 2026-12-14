@@ -14,11 +14,11 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from deepspace3d import export_web_gallery
-from deepspace3d.celestial_dome import (
+from deepskycraft import export_web_gallery
+from deepskycraft.celestial_dome import (
     ICRS_TO_GALACTIC, SKY_FILES, STAR_LAYOUT, export_celestial_dome, icrs_vectors, parse_hipparcos_tsv,
 )
-from deepspace3d.web_export import WebExportConfig
+from deepskycraft.web_export import WebExportConfig
 from test_v1_2_m1_web_warp_gallery import targets
 from web_browser import headless_browser
 
@@ -27,7 +27,7 @@ def test_offline_dome_is_deterministic_compact_and_aligned(tmp_path, monkeypatch
     def no_network(*args, **kwargs):
         pytest.fail("Offline export attempted a catalog lookup")
 
-    monkeypatch.setattr("deepspace3d.celestial_dome.urlopen", no_network)
+    monkeypatch.setattr("deepskycraft.celestial_dome.urlopen", no_network)
     first, second = tmp_path / "one", tmp_path / "two"
     options = dict(allow_network=False, cache_path=tmp_path / "missing.json")
     result = export_celestial_dome(first, **options)
@@ -82,7 +82,7 @@ def test_hipparcos_epoch_and_successful_cache(tmp_path, monkeypatch):
         return BytesIO("\n".join(f"{i}\t{i % 360}\t-20\t5.0\t.5\t0\t0"
                                  for i in range(1, 8851)).encode())
 
-    monkeypatch.setattr("deepspace3d.celestial_dome.urlopen", catalog)
+    monkeypatch.setattr("deepskycraft.celestial_dome.urlopen", catalog)
     path = tmp_path / "hipparcos_bright_6p5.json"
     assert export_celestial_dome(tmp_path / "download", cache_path=path)["source"] == "hipparcos"
     assert export_celestial_dome(tmp_path / "offline", cache_path=path,

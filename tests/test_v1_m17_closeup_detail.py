@@ -10,13 +10,13 @@ from PIL import Image
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from deepspace3d import pipeline
-from deepspace3d.contracts import CameraPose, StarField, default_camera_z
-from deepspace3d.hd_cloud import HdCloudConfig, build_hd_nebula_cloud
-from deepspace3d.presets import BUILTIN_PRESETS, TARGET_PROFILES, PostProcessConfig
-from deepspace3d.project_io import ProjectState, load_project, save_project
-from deepspace3d.renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
-from deepspace3d.web_export import export_web_bundle
+from deepskycraft import pipeline
+from deepskycraft.contracts import CameraPose, StarField, default_camera_z
+from deepskycraft.hd_cloud import HdCloudConfig, build_hd_nebula_cloud
+from deepskycraft.presets import BUILTIN_PRESETS, TARGET_PROFILES, PostProcessConfig
+from deepskycraft.project_io import ProjectState, load_project, save_project
+from deepskycraft.renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
+from deepskycraft.web_export import export_web_bundle
 
 
 def test_settings_and_legacy_projects(tmp_path):
@@ -103,10 +103,10 @@ def test_gpu_detail_home_sky_star_and_world_lock(foreground):
 def test_controls_project_reload_and_web_bundle(tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     app = QApplication.instance() or QApplication([])
-    window = DeepSpaceWorkbench(cache_root=tmp_path / "cache")
+    window = DeepSkyCraftWorkbench(cache_root=tmp_path / "cache")
     try:
         path = tmp_path / "cloud.png"
         photo = _photo()

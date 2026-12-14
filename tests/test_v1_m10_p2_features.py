@@ -17,15 +17,15 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import batch_queue as batch, hardware
-from deepspace3d.camera_paths import build_camera_template, pose_stays_within_frustum, resolve_focus_points
-from deepspace3d.channel_compose import compose_channels, save_composite
-from deepspace3d.contracts import default_camera_z
-from deepspace3d.pipeline import (
+from deepskycraft import batch_queue as batch, hardware
+from deepskycraft.camera_paths import build_camera_template, pose_stays_within_frustum, resolve_focus_points
+from deepskycraft.channel_compose import compose_channels, save_composite
+from deepskycraft.contracts import default_camera_z
+from deepskycraft.pipeline import (
     CameraExportConfig, VolumeSceneConfig, build_camera_path_for_scene, export_scene_video,
     prepare_volume_scene, render_camera_route,
 )
-from deepspace3d.project_io import ProjectState, load_project, save_project
+from deepskycraft.project_io import ProjectState, load_project, save_project
 
 
 @pytest.mark.parametrize("memory,ram,width,preview,layers", [
@@ -255,11 +255,11 @@ def test_gpu_cruise_returns_home_without_black_borders(tmp_path, channels, n):
 def workbench(tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui import workbench as ui
+    from deepskycraft.ui import workbench as ui
 
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(ui, "detect_hardware_profile", lambda: hardware.HardwareProfile("集成显卡", None, 8, 4))
-    window = ui.DeepSpaceWorkbench(cache_root=tmp_path / "cache")
+    window = ui.DeepSkyCraftWorkbench(cache_root=tmp_path / "cache")
     window._set_output_dir(tmp_path / "output")
     window.show()
     try:
@@ -285,7 +285,7 @@ def wait_job(window):
 
 
 def test_workbench_recommendation_and_export(workbench, monkeypatch):
-    from deepspace3d.ui import workbench as ui
+    from deepskycraft.ui import workbench as ui
     w = workbench
     ui._select_data(w.output_width, 3840)
     w.control_tabs.setCurrentIndex(2)

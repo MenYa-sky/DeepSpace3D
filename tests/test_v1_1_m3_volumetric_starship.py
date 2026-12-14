@@ -2,12 +2,12 @@
 
 import numpy as np
 
-from deepspace3d import GaussianCloudConfig, StarField, augment_starship_corridor_starfield, build_gaussian_cloud
-from deepspace3d.astro_catalog import GaiaSource
-from deepspace3d.contracts import default_camera_z
-from deepspace3d.gaussian_cloud import _disk_surface, _nebula_cavity
-from deepspace3d.nebula_depth import estimate_nebula_depth_and_thickness
-from deepspace3d.volume_grid import _LUMA, _floating_signal
+from deepskycraft import GaussianCloudConfig, StarField, augment_starship_corridor_starfield, build_gaussian_cloud
+from deepskycraft.astro_catalog import GaiaSource
+from deepskycraft.contracts import default_camera_z
+from deepskycraft.gaussian_cloud import _disk_surface, _nebula_cavity
+from deepskycraft.nebula_depth import estimate_nebula_depth_and_thickness
+from deepskycraft.volume_grid import _LUMA, _floating_signal
 
 
 def test_frame_zero_halo_matches_photo_density_and_accounts_for_catalog_stars():

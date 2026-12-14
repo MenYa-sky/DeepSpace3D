@@ -11,11 +11,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     TARGET_PROFILES, TARGET_TYPES, NebulaDepthConfig, PostProcessConfig, TargetProfile,
     detect_target_type, estimate_nebula_depth_and_thickness, load_project, render_preview_sequence,
 )
-from deepspace3d import pipeline
+from deepskycraft import pipeline
 
 
 @pytest.fixture
@@ -62,7 +62,7 @@ def test_target_morphology_and_profiles(galaxy):
     ("LDN_1235_LRGB1", "dark_dust"), ("M1", "remnant"), ("ngc6992", "remnant"),
 ])
 def test_image_only_on_read_only_photos(name, expected):
-    from deepspace3d.io_loader import load_image_rgb_float32
+    from deepskycraft.io_loader import load_image_rgb_float32
     photo = Path(r"E:\photo_out\0-深空天体") / f"{name}.jpg"
     if not photo.is_file():
         pytest.skip("本机未安装实测素材")
@@ -157,10 +157,11 @@ def test_offscreen_workbench_target_and_live_preview(photo, tmp_path, monkeypatc
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QFileDialog
 
-    from deepspace3d.ui import workbench
+    from deepskycraft.ui import workbench
 
     app = QApplication.instance() or QApplication([])
-    window = workbench.DeepSpaceWorkbench()
+    window = workbench.DeepSkyCraftWorkbench()
+    assert window._cache_root.is_relative_to(tmp_path)
     project = tmp_path / "preview.ds3d.json"
     render_times = []
     with Image.open(photo) as image:

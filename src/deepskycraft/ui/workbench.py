@@ -8,7 +8,6 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import partial
 import math
-import os
 from time import monotonic
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -26,11 +25,12 @@ from PySide6.QtWidgets import (
 
 from . import theme
 from ..astro_catalog import check_cancelled, resolve_target_hint
-from ..cache_manager import CACHE_ROOT, cache_usage, clean_reproducible_cache
+from ..cache_manager import cache_usage, clean_reproducible_cache, workbench_cache_root
 from ..user_presets import UserPresets
 from ..batch_queue import BatchJobResult, load_batch_state, run_batch_projects
 from ..camera_paths import (
-    MAX_FOCUS_BOW, STARSHIP_ORBIT_RANGE, STARSHIP_SWEEP_DEG, default_focus_bows, default_starship_orbit_deg,
+    CLOUD_CAMERAS, DESKTOP_CAMERAS, REVEAL_CAMERAS, MAX_FOCUS_BOW, STARSHIP_ORBIT_RANGE, STARSHIP_SWEEP_DEG,
+    default_focus_bows, default_starship_orbit_deg,
     resolve_focus_points, sample_focus_arc,
 )
 from ..channel_compose import CHANNELS, CHANNEL_EXTENSIONS, compose_channels, save_composite
@@ -42,7 +42,7 @@ from ..nebula_depth import LocalEdit
 from ..pipeline import (
     CameraExportConfig, PreparedVolumeScene, Progress, VolumeSceneConfig,
     _DEFAULT_PREVIEW_EDGE, _MAX_VOLUME_WORKING_EDGE, _camera_stars, _check_export_files, _render_preview_with_pose, _rgb8,
-    _volume_source_paths, apply_local_edits_to_scene, preview_renderer,
+    _scene_for_camera, _volume_source_paths, apply_local_edits_to_scene, build_camera_path_for_scene, preview_renderer,
     export_scene_video, inspect_scene_quality, prepare_volume_scene, render_camera_route, render_auxiliary_view, render_preview_sequence,
 )
 from ..project_io import ProjectState, autosave_path, load_project, load_recoverable_session, save_project
@@ -56,17 +56,18 @@ from ..web_export import export_web_bundle
 
 _ROOT = Path(__file__).resolve().parents[3]
 _SAMPLES = _ROOT / "datasets" / "samples"
-_DURATIONS = (6, 10, 12, 14, 18)
+_DURATIONS = (6, 8, 10, 12, 14, 18)
 _FPS = CameraExportConfig().fps
 _WORKBENCH_GRADE = PostProcessConfig(closeup_sharpen=0.35, micro_filament=0.28)
 _EXPLORE_KEYS = {ord(k): k for k in "WASDQER"} | {Qt.Key.Key_Shift: "SHIFT"}
 _IMAGE_FILTER = "图像 (" + " ".join(f"*{ext}" for ext in _SUPPORTED_EXTS) + ");;所有文件 (*.*)"
-_PROJECT_FILTER = "DeepSpace3D 工程 (*.ds3d.json)"
+_PROJECT_FILTER = "DeepSkyCraft 工程 (*.ds3d.json)"
 _BATCH_STATUS = {"completed": "已完成", "failed": "失败", "cancelled": "已取消"}
 _PROGRESS_LABELS = {
     "load": "读取素材", "astap": "ASTAP 离线星野解算…", "gaia": "查询 Gaia / Hipparcos 星表…",
     "separate": "分离恒星与星云…", "reconstruct": "构建高清云层…",
     "detail": "恢复照片细节", "ready": "场景已就绪", "upload": "上传场景到 GPU",
+    "plan_reveal": "重建云体并比较遮挡路线…", "lighting": "计算云内光照与散射…",
     "encode": "完成 MP4 编码", "transcode": "转码 1080p 分享版", "done": "导出完成",
 }
 
@@ -403,7 +404,7 @@ class _Job(QObject):
         self.operation = operation
         self.cancel = cancel if cancel is not None else Event()
         # Let the worker finish native cleanup independently of the window.
-        self._thread = Thread(target=self.run, name="deepspace-workbench", daemon=not finish_cleanup)
+        self._thread = Thread(target=self.run, name="deepskycraft-workbench", daemon=not finish_cleanup)
 
     def start(self) -> None:
         self._thread.start()
@@ -486,12 +487,12 @@ class _LivePreview:
     fps: float
 
 
-class DeepSpaceWorkbench(QMainWindow):
+class DeepSkyCraftWorkbench(QMainWindow):
     _batch_update = Signal(int, int, object, str, str)
 
     def __init__(self, *, cache_root: Path | None = None, preset_path: Path | None = None) -> None:
         super().__init__()
-        self._cache_root = cache_root or Path(os.environ.get("DEEPSPACE3D_WORKBENCH_CACHE", CACHE_ROOT))
+        self._cache_root = cache_root or workbench_cache_root()
         self._presets = UserPresets(preset_path)
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
@@ -501,11 +502,16 @@ class DeepSpaceWorkbench(QMainWindow):
         self._detail_timer.setSingleShot(True)
         self._detail_timer.setInterval(180)
         self._detail_timer.timeout.connect(self._refresh_detail_preview)
+        self._route_timer = QTimer(self)
+        self._route_timer.setSingleShot(True)
+        self._route_timer.setInterval(140)
+        self._route_timer.timeout.connect(self._plan_route)
+        self._route_job = self._route_source = self._route_settings = self._route_result = None
         self._last_saved_state = None
         self._progress_start = monotonic()
         self._seconds_per_unit = None
         self._previous_progress = None
-        self.setWindowTitle("DeepSpace3D · 工作台")
+        self.setWindowTitle("DeepSkyCraft · 深空工坊")
         self.resize(1400, 860)
         self.setMinimumSize(1160, 720)
         theme.load_offscreen_fonts()
@@ -568,9 +574,12 @@ class DeepSpaceWorkbench(QMainWindow):
         self._job: _Job | None = None
         self._receive_result: Callable[[object], None] | None = None
         self._closing = False
-        self._dolly_fraction = TARGET_PROFILES["emission"].dolly_fraction
+        # The reveal travels inside the fitted volume. Its 0–100% travel
+        # must not leak into the 0–60% controls used by the other shots.
+        self._dollies = {"standard": TARGET_PROFILES["emission"].dolly_fraction, "cloud_reveal": .57}
         self._angles: dict[str, float | None] = {
             "arc": TARGET_PROFILES["emission"].orbit_deg,
+            "cloud_reveal": CameraExportConfig("cloud_reveal").orbit_deg,
             "starship_voyage": STARSHIP_SWEEP_DEG,
         }
 
@@ -652,6 +661,48 @@ class DeepSpaceWorkbench(QMainWindow):
     def _refresh_route(self) -> None:
         if self.view_selector.currentData() == "camera_route":
             self._refresh_canvas()
+
+    def _plan_route(self) -> None:
+        """Solve off the UI thread. Coalesce slider movement during the first volume fit."""
+        if (self._closing or self.scene is None or self._route_job is not None
+                or self.view_selector.currentData() != "camera_route"
+                or self.camera_mode.currentData() not in REVEAL_CAMERAS or self._explore_camera is not None):
+            return
+        scene = self._route_source = self.scene
+        camera = self._route_settings = self._camera_config()
+        cancel = Event()
+        job = self._route_job = _Job(
+            lambda _: build_camera_path_for_scene(scene, camera, cancel_event=cancel),
+            cancel, finish_cleanup=False,
+        )
+        job.result.connect(self._route_ready)
+        job.error.connect(self._route_error)
+        job.finished.connect(self._route_finished)
+        job.start()
+
+    def _route_current(self) -> bool:
+        return (not self._closing and self._route_source is self.scene and self.scene is not None
+                and self.view_selector.currentData() == "camera_route"
+                and self._route_settings == self._camera_config())
+
+    @Slot(object)
+    def _route_ready(self, result) -> None:
+        if self._route_current() and self._explore_camera is None and not self._live_timer.isActive():
+            self._route_result = result
+            self._refresh_canvas()
+
+    @Slot(str)
+    def _route_error(self, message: str) -> None:
+        if self._route_current():
+            self.view_legend.setText(message)
+
+    @Slot()
+    def _route_finished(self) -> None:
+        self._route_job = None
+        if not self._route_current():
+            self._route_source = self._route_result = None
+            if not self._closing:
+                self._route_timer.start()
 
     def _show_quality(self, metrics: dict | None = None) -> None:
         warnings = inspect_scene_quality(self.scene, metrics) if self.scene is not None else []
@@ -888,7 +939,7 @@ class DeepSpaceWorkbench(QMainWindow):
         self.transport.setFixedHeight(46)
         actions = QHBoxLayout(self.transport)
         actions.setContentsMargins(8, 0, 10, 0)
-        self.timeline = _slider(0, _DURATIONS[1] * _FPS - 1, 0)
+        self.timeline = _slider(0, 10 * _FPS - 1, 0)
         self.timeline.setAccessibleName("预览时间轴")
         # Keep the original percentage and camera phase available as tooltips.
         self.timeline_value = QLabel("0%", self.transport)
@@ -1019,7 +1070,7 @@ class DeepSpaceWorkbench(QMainWindow):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        brand = QLabel("DeepSpace3D")
+        brand = QLabel("DeepSkyCraft")
         brand.setObjectName("wordmark")
         brand.setFixedHeight(44)
         layout.addWidget(brand)
@@ -1204,13 +1255,17 @@ class DeepSpaceWorkbench(QMainWindow):
         self.camera_mode = _combo([
             ("星际飞船穿越 (starship_voyage)", "starship_voyage"),
             ("椭圆横掠 (elliptical)", "elliptical"),
+            ("云间漫游 (cloud_drift)", "cloud_drift"),
+            ("云体穿行 (cloud_volume)", "cloud_volume"),
+            ("穿云追光 (cloud_reveal)", "cloud_reveal"),
+            ("沉浸穿云 (cloud_immersion)", "cloud_immersion"),
             ("深邃直推 (push_in)", "push_in"),
             ("轻柔呼吸视差 (breathe)", "breathe"),
             ("多点巡航 (multi_focus)", "multi_focus"),
         ], selected=1)
         self.dolly = _slider(0, 60, 0)
         self.orbit = _slider(0, 30, 0)
-        self.duration = _slider(0, len(_DURATIONS) - 1, 1)
+        self.duration = _slider(0, len(_DURATIONS) - 1, _DURATIONS.index(10))
         self.dolly.setAccessibleName("推进深度")
         self.orbit.setAccessibleName("弧线角度")
         self.duration.setAccessibleName("时长")
@@ -1477,6 +1532,20 @@ class DeepSpaceWorkbench(QMainWindow):
 
     def _engine_changed(self) -> None:
         hd = self.engine.currentData() == "hd_cloud"
+        drift = self.camera_mode.model().item(self.camera_mode.findData("cloud_drift"))
+        drift.setEnabled(hd)
+        drift.setToolTip("沿明暗交界定焦侧移，呈现分层气体与尘埃遮挡" if hd else "云间漫游需要高清云层")
+        volume = self.camera_mode.model().item(self.camera_mode.findData("cloud_volume"))
+        volume.setEnabled(hd)
+        volume.setToolTip("沿同一轨迹穿行三维云气，遮挡后的结构由照片推测" if hd else "云体穿行需要高清云层")
+        reveal = self.camera_mode.model().item(self.camera_mode.findData("cloud_reveal"))
+        reveal.setEnabled(hd)
+        reveal.setToolTip("寻找暗尘后方的亮云，随视角计算吸收和散射" if hd else "穿云追光需要高清云层")
+        immersion = self.camera_mode.model().item(self.camera_mode.findData("cloud_immersion"))
+        immersion.setEnabled(hd)
+        immersion.setToolTip("沿追光路线深入云层，按天体类型重建近景云丝与尘埃" if hd else "沉浸穿云需要高清云层")
+        if not hd and self.camera_mode.currentData() in CLOUD_CAMERAS:
+            self._select_camera_mode("elliptical")
         for widget in (self.depth_range_row, self.cloud_thickness_row, self.cavity_mode, self.depth_samples):
             self.build_form.setRowVisible(widget, hd)
         for widget in (self.volume_mode, self.grid_quality):
@@ -1486,7 +1555,7 @@ class DeepSpaceWorkbench(QMainWindow):
 
     def _camera_config(self) -> CameraExportConfig:
         return CameraExportConfig(
-            camera_mode=self.camera_mode.currentData(), dolly_fraction=self._dolly_fraction,
+            camera_mode=self.camera_mode.currentData(), dolly_fraction=self._dollies[self._dolly_mode],
             orbit_deg=self._angles[self._angle_mode], focus_xy=self._manual_focus,
             duration_sec=self._durations[self.duration.value()],
             fps=self._fps, output_width=self.output_width.currentData(), out_dir=self._output_dir,
@@ -1758,7 +1827,9 @@ class DeepSpaceWorkbench(QMainWindow):
         self.save_project_button.setEnabled(idle and self.sample_path is not None)
         self.reset_focus_button.setEnabled(idle and self.sample_path is not None)
         self.export_button.setEnabled(idle and ready)
-        self.web_export_button.setEnabled(idle and hd_ready and self.camera_mode.currentData() != "starship_voyage")
+        desktop_only = self.camera_mode.currentData() in DESKTOP_CAMERAS
+        self.web_export_button.setEnabled(idle and hd_ready and not desktop_only)
+        self.web_export_button.setToolTip("此镜头仅用于桌面预览和视频，请切换运镜后导出网页" if desktop_only else "")
         for quick, action in ((self.quick_save, self.save_project_button), (self.quick_open, self.open_project_button),
                               (self.quick_mp4, self.export_button), (self.quick_web, self.web_export_button)):
             quick.setEnabled(action.isEnabled())
@@ -1784,22 +1855,31 @@ class DeepSpaceWorkbench(QMainWindow):
     def _select_camera_mode(self, mode: str) -> None:
         if mode == "dual_focus":
             mode = "multi_focus"
+        if mode in CLOUD_CAMERAS and self.engine.currentData() != "hd_cloud":
+            raise ValueError("云间漫游、云体穿行、穿云追光和沉浸穿云需要高清云层，请切换引擎后再选择此镜头")
         index = self.camera_mode.findData(mode)
         self.camera_mode.setCurrentIndex(index if index >= 0 else self.camera_mode.findData("elliptical"))
 
     @property
     def _angle_mode(self) -> str:
-        return "starship_voyage" if self.camera_mode.currentData() == "starship_voyage" else "arc"
+        mode = self.camera_mode.currentData()
+        if mode in REVEAL_CAMERAS:
+            return "cloud_reveal"
+        return mode if mode == "starship_voyage" else "arc"
+
+    @property
+    def _dolly_mode(self) -> str:
+        return "cloud_reveal" if self.camera_mode.currentData() in REVEAL_CAMERAS else "standard"
 
     def _set_camera_motion(self, mode: str, dolly: float, angle: float | None) -> None:
         self._select_camera_mode(mode)
-        self._dolly_fraction = dolly
+        self._dollies[self._dolly_mode] = dolly
         self._angles[self._angle_mode] = angle
         self._sync_motion_sliders()
         self._schedule_autosave()
 
     def _dolly_changed(self, value: int) -> None:
-        self._dolly_fraction = value / 100
+        self._dollies[self._dolly_mode] = value / 100
         self._sync_motion_sliders()
         self._stop_live_preview()
 
@@ -1811,16 +1891,18 @@ class DeepSpaceWorkbench(QMainWindow):
     def _sync_motion_sliders(self) -> None:
         # Integer slider positions approximate the project values until the user edits that control.
         mode = self._angle_mode
+        dolly = self._dollies[self._dolly_mode]
         angle = self._angles[mode]
         target = self.target_type.currentData()
         if target == "auto":
             target = self._detected_target or "auto"
         degrees = default_starship_orbit_deg(target) if angle is None else angle
         with QSignalBlocker(self.dolly), QSignalBlocker(self.orbit):
-            self.dolly.setValue(round(self._dolly_fraction * 100))
-            self.orbit.setRange(*(STARSHIP_ORBIT_RANGE if mode == "starship_voyage" else (0, 30)))
+            self.dolly.setMaximum(100 if mode == "cloud_reveal" else 60)
+            self.dolly.setValue(round(dolly * 100))
+            self.orbit.setRange(*(STARSHIP_ORBIT_RANGE if mode == "starship_voyage" else
+                                  (0, 40 if mode == "cloud_reveal" else 30)))
             self.orbit.setValue(round(degrees))
-        dolly = self._dolly_fraction
         self.dolly_value.setText(f"{dolly:.2f}" if dolly == self.dolly.value() / 100 else f"{dolly:g}")
         self.orbit_value.setText(("自动 " if angle is None else "") + f"{degrees:g}°")
         for label, value in ((self.dolly_value, dolly), (self.orbit_value, degrees)):
@@ -1839,9 +1921,16 @@ class DeepSpaceWorkbench(QMainWindow):
         self.reset_arc_button.setVisible(multi)
         self.reset_focus_button.setVisible(not multi)
         self.focus_hint.setText("点击添加焦点，拖动焦点或圆柄调节路径" if multi else "点击预览图设置焦点")
-        phases = {"starship_voyage": "逼近 → 掠飞 → 滑出", "multi_focus": "依次巡航"}
+        if mode in CLOUD_CAMERAS:
+            self.focus_hint.setText("自动寻找明暗交界，也可点击指定云壁或暗带")
+        if mode in REVEAL_CAMERAS:
+            self.focus_hint.setText("点选想看到的亮云，镜头会从暗尘一侧绕入")
+        phases = {"starship_voyage": "逼近 → 掠飞 → 滑出", "multi_focus": "依次巡航",
+                  "cloud_reveal": "接近暗尘 → 绕入云隙 → 亮壁展开",
+                  "cloud_immersion": "绕过暗尘 → 掠过云丝 → 进入云层",
+                  "cloud_drift": "靠近 → 沿云壁侧移 → 缓停", "cloud_volume": "靠近 → 掠过立体云壁 → 缓停"}
         self.timeline_middle.setText(phases.get(mode, "镜头中段"))
-        self.timeline_middle.setVisible(starship)
+        self.timeline_middle.setVisible(mode in DESKTOP_CAMERAS)
         self._update_timeline_label()
         self._sync_actions()
         self._update_focus_status()
@@ -2078,6 +2167,10 @@ class DeepSpaceWorkbench(QMainWindow):
         with QSignalBlocker(self.cavity_mode):
             self.cavity_mode.setChecked(False)
         self.scene = self._built_cfg = self._manual_focus = None
+        self._route_timer.stop()
+        if self._route_job is not None:
+            self._route_job.cancel.set()
+        self._route_source = self._route_result = None
         self._focus_arc_bows = ()
         self._set_focus_points(())
         self._camera_preview = None
@@ -2318,8 +2411,21 @@ class DeepSpaceWorkbench(QMainWindow):
                 ))
             else:
                 frame = apply_post_process(frame, grade)
-        if scene is not None and view == "camera_route":
-            frame = render_camera_route(scene, self._camera_config(), frame, pose)
+        if scene is not None and view == "camera_route" and self.camera_mode.currentData() in REVEAL_CAMERAS:
+            if self._route_current() and self._route_result is not None:
+                frame = render_camera_route(scene, self._camera_config(), frame, pose, prepared=self._route_result)
+            else:
+                self._route_result = None
+                self.view_legend.setText("正在分析云层遮挡与取景范围…")
+                if self._route_job is None:
+                    self._route_timer.start()
+        else:
+            self._route_timer.stop()
+            if self._route_job is not None:
+                self._route_job.cancel.set()
+            self._route_source = self._route_result = None
+            if scene is not None and view == "camera_route":
+                frame = render_camera_route(scene, self._camera_config(), frame, pose)
         self.preview.set_image(frame, aspect=self._input_aspect, pose=pose)
 
     def _explore_size(self, edge: int) -> tuple[int, int]:
@@ -2332,9 +2438,27 @@ class DeepSpaceWorkbench(QMainWindow):
             return
         self._stop_live_preview()
         scene = self.scene
+        if self._job is not None or scene is None or self._built_cfg != self._scene_config():
+            self._stop_explore()
+            self._job_error("请先构建场景")
+            return
+        mode = self.camera_mode.currentData()
+        if mode in CLOUD_CAMERAS:
+            # Preparing the material can involve waiting for a retiring preview
+            # and fitting millions of samples. Keep that work off the Qt thread.
+            cancel = self._build_cancel = Event()
+            self._start_job(lambda _: _scene_for_camera(scene, mode, cancel_event=cancel),
+                            self._enter_explore, {"cloud_volume": "重建三维云体",
+                                                  "cloud_reveal": "计算云体光照",
+                                                  "cloud_immersion": "重建多尺度云丝与光照"}.get(mode, "准备云间漫游"),
+                            cancel_event=cancel)
+            return
+        self._enter_explore(scene)
+
+    def _enter_explore(self, scene: PreparedVolumeScene) -> None:
         try:
-            if self._job is not None or scene is None or self._built_cfg != self._scene_config():
-                raise ValueError("请先构建场景")
+            with QSignalBlocker(self.explore_button):
+                self.explore_button.setChecked(True)
             self._explore_camera = FreeExploreCamera.for_volume(scene.volume)
             self._explore_stars = _camera_stars(scene, "turntable")
             self._explore_renderer, self._explore_config = self._explore_resources.enter_context(
@@ -2504,7 +2628,10 @@ class DeepSpaceWorkbench(QMainWindow):
             path = path.parent.resolve() / path.name
             _check_export_files(self.scene, path.parent, (path.name,))
             size = self._explore_size(max(1920, self.output_width.currentData()))
-            with preview_renderer(self.scene, self._explore_stars, *size, lightweight=False,
+            scene = self.scene
+            if self.camera_mode.currentData() in CLOUD_CAMERAS:
+                scene = _scene_for_camera(scene, self.camera_mode.currentData())
+            with preview_renderer(scene, self._explore_stars, *size, lightweight=False,
                                   post_process=self._post_process()) as (renderer, config):
                 frame = renderer.render_frame(self._explore_camera.to_pose(), config)
             frame = np.ascontiguousarray(apply_post_process(frame, self._post_process()))
@@ -2820,6 +2947,8 @@ class DeepSpaceWorkbench(QMainWindow):
             if stage == "render":
                 label = f"渲染帧 {message}"
                 percent = 20 + round(75 * done / steps)
+            elif stage in ("plan_reveal", "lighting"):
+                percent = 20
             elif stage in ("upload", "encode", "transcode", "done"):
                 percent = {"upload": 20, "encode": 95, "transcode": 98, "done": 100}[stage]
             else:
@@ -2934,6 +3063,9 @@ class DeepSpaceWorkbench(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._closing = True
+        self._route_timer.stop()
+        if self._route_job is not None:
+            self._route_job.cancel.set()
         self._stop_live_preview(restore_canvas=False)
         if self._build_cancel is not None:
             self._build_cancel.set()
@@ -2948,10 +3080,15 @@ class DeepSpaceWorkbench(QMainWindow):
         super().closeEvent(event)
 
 
+# Older automation scripts construct the window directly.
+DeepSpaceWorkbench = DeepSkyCraftWorkbench
+
+
 def launch_workbench(sample: Path | None = None, out_dir: Path | None = None) -> int:
     app = QApplication([])
+    app.setApplicationName("DeepSkyCraft")
     app.setStyle("Fusion")
-    window = DeepSpaceWorkbench()
+    window = DeepSkyCraftWorkbench()
     if out_dir is not None:
         window._set_output_dir(Path(out_dir).resolve())
     if sample is not None:

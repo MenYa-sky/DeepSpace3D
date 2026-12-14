@@ -8,20 +8,20 @@ from tempfile import TemporaryDirectory
 from PIL import Image
 import pytest
 
-from deepspace3d.pipeline import CameraExportConfig, VolumeSceneConfig
-from deepspace3d.project_io import ProjectState, autosave_path, load_project, save_project
+from deepskycraft.pipeline import CameraExportConfig, VolumeSceneConfig
+from deepskycraft.project_io import ProjectState, autosave_path, load_project, save_project
 
 
 @pytest.fixture
 def window(tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     app = QApplication.instance() or QApplication([])
     # A test runner can put tmp_path in .cache, where durable presets are disallowed.
     with TemporaryDirectory(dir=Path(__file__).resolve().parents[1], prefix=".test-motion-") as folder:
-        w = DeepSpaceWorkbench(cache_root=tmp_path / "cache", preset_path=Path(folder) / "presets.json")
+        w = DeepSkyCraftWorkbench(cache_root=tmp_path / "cache", preset_path=Path(folder) / "presets.json")
         try:
             yield w
         finally:
@@ -56,6 +56,25 @@ def test_preserves_motion_until_that_slider_changes(window, tmp_path, monkeypatc
     assert window._camera_config() == replace(camera, dolly_fraction=0.42)
     window.orbit.setValue(11)
     assert window._camera_config() == replace(camera, dolly_fraction=0.42, orbit_deg=11)
+
+
+def test_reveal_travel_is_independent_of_the_standard_slider(window, tmp_path):
+    camera = CameraExportConfig(camera_mode="cloud_volume", dolly_fraction=.39256, orbit_deg=19.)
+    open_project(window, tmp_path, camera)
+    window._select_camera_mode("cloud_reveal")
+    assert (window.dolly.maximum(), window.dolly.value(), window.orbit.value()) == (100, 57, 27)
+    window.dolly.setValue(86)
+    window._select_camera_mode("cloud_volume")
+    assert window.dolly.maximum() == 60 and window._camera_config() == camera
+    window._select_camera_mode("cloud_reveal")
+    assert window.dolly.value() == 86 and window._camera_config().dolly_fraction == .86
+    deep = replace(camera, camera_mode="cloud_reveal", dolly_fraction=.9132, orbit_deg=35.)
+    window._restore_camera_settings(deep)
+    assert window.dolly.value() == 91 and window._camera_config() == deep
+    window._select_camera_mode("cloud_immersion")
+    assert window._camera_config() == replace(deep, camera_mode="cloud_immersion")
+    window._select_camera_mode("cloud_reveal")
+    assert window._camera_config() == deep
 
 
 @pytest.mark.parametrize(("target", "angle"), [("galaxy", 45), ("auto", 32)])

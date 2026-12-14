@@ -11,13 +11,13 @@ from scipy.spatial import cKDTree
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from deepspace3d.pipeline import (
+from deepskycraft.pipeline import (
     VolumeSceneConfig, CameraExportConfig, prepare_volume_scene, export_scene_video, _crop_reference,
 )
-from deepspace3d.contracts import look_at, perspective
-from deepspace3d.renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
-from deepspace3d.pipeline import build_camera_path_for_scene
-from deepspace3d.presets import TARGET_PROFILES
+from deepskycraft.contracts import look_at, perspective
+from deepskycraft.renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
+from deepskycraft.pipeline import build_camera_path_for_scene
+from deepskycraft.presets import TARGET_PROFILES
 
 SOURCE = Path("E:/photo_out/0-深空天体")
 OUT = ROOT / "outputs/v1_m8_verify"

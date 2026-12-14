@@ -18,7 +18,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from .camera_paths import resolve_focus_points
+from .camera_paths import CLOUD_CAMERAS, resolve_focus_points
 from .celestial_dome import SKY_FILES, export_celestial_dome
 from .contracts import default_camera_z
 from .hd_cloud import _OVERSCAN
@@ -105,6 +105,8 @@ def _write_stars(scene, camera_mode, folder, cfg):
 
 
 def _tour(scene, camera, enabled):
+    if camera.camera_mode in CLOUD_CAMERAS:
+        raise ValueError("云间漫游、云体穿行、穿云追光和沉浸穿云仅支持桌面预览与视频，请切换镜头后再导出网页")
     if not enabled:
         focus = camera.focus_xy or scene.default_camera_focus(camera.camera_mode)
         if camera.camera_mode == "multi_focus":
@@ -245,7 +247,7 @@ def export_web_bundle(scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, o
         _copy_viewer(stage)
         (stage / "EMBED_README.txt").write_text(
             f"将整个 {out.name} 文件夹上传到摄影主页，保持文件相对位置。把下面一行放进主页，按需调整路径与高度。\n\n"
-            f'<iframe title="深空摄影 3D 互动展示" src="./{quote(out.name)}/index.html" '
+            f'<iframe title="DeepSkyCraft · 深空摄影 3D 互动展示" src="./{quote(out.name)}/index.html" '
             'loading="lazy" style="width:100%;height:70vh;border:0"></iframe>\n\n'
             "本地预览：在本文件夹打开终端，运行 python -m http.server 8000 --bind 127.0.0.1\n"
             "在浏览器访问 http://127.0.0.1:8000/ 。按 Ctrl+C 结束预览。\n", encoding="utf-8")

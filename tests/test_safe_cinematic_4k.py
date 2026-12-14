@@ -11,7 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     CameraPose,
     NebulaVolume,
     VolumeRenderConfig,
@@ -19,7 +19,7 @@ from deepspace3d import (
     build_safe_cinematic_path,
     default_camera_z,
 )
-from deepspace3d.camera_paths import pose_stays_within_frustum
+from deepskycraft.camera_paths import pose_stays_within_frustum
 from scripts.render_poc_video import _scale_wcs
 
 

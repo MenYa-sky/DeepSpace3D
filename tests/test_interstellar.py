@@ -10,7 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     CameraPose,
     NebulaVolume,
     SceneImageSet,
@@ -25,8 +25,8 @@ from deepspace3d import (
     estimate_salient_focus,
     load_sample_dir,
 )
-from deepspace3d.renderers import wgpu_volume_renderer
-from deepspace3d.star_separation import separate_stars_and_nebula
+from deepskycraft.renderers import wgpu_volume_renderer
+from deepskycraft.star_separation import separate_stars_and_nebula
 
 
 def _stars(positions, radii) -> StarField:

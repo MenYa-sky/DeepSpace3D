@@ -14,15 +14,15 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     CameraPose, HdCloudConfig, HdCloudRenderConfig, StarField, WgpuHdCloudRenderer,
     build_hd_nebula_cloud, build_safe_cinematic_path, default_camera_z, extract_star_sprite_atlas,
 )
-from deepspace3d.astro_catalog import (
+from deepskycraft.astro_catalog import (
     GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaCone, GaiaSource, HipparcosCatalogCache,
     bailer_jones_distance_pc, match_stars_to_gaia, query_hipparcos_cone,
 )
-from deepspace3d.camera_paths import pose_stays_within_frustum
+from deepskycraft.camera_paths import pose_stays_within_frustum
 
 
 def test_bailer_jones_mode_and_hipparcos_fallback() -> None:
@@ -161,7 +161,7 @@ def test_gpu_sprite_photo_alignment_no_double_draw_and_dust_occlusion() -> None:
 
 
 def test_reflection_cluster_anchors_bright_star_without_flattening_field():
-    from deepspace3d.pipeline import _reflection_star_depths
+    from deepskycraft.pipeline import _reflection_star_depths
     h, w = 64, 96
     cloud = build_hd_nebula_cloud(np.full((h, w, 3), 0.16, np.float32))
     xy = np.array([[35, 24], [53, 37], [60, 20]])
@@ -231,7 +231,7 @@ def test_offscreen_workbench_defaults_to_hd_and_shows_sprite_counts(tmp_path, mo
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     photo = tmp_path / "star.png"
     y, x = np.ogrid[:64, :96]
@@ -239,7 +239,8 @@ def test_offscreen_workbench_defaults_to_hd_and_shows_sprite_counts(tmp_path, mo
     rgb = np.rint(rgb).astype(np.uint8)
     Image.fromarray(rgb).save(photo)
     app = QApplication.instance() or QApplication([])
-    window = DeepSpaceWorkbench()
+    window = DeepSkyCraftWorkbench()
+    assert window._cache_root.is_relative_to(tmp_path)
     try:
         window.show()
         window._source_loaded(photo, rgb)

@@ -1,4 +1,4 @@
-"""Serial rendering of saved DeepSpace3D projects."""
+"""Serial rendering of saved DeepSkyCraft projects."""
 
 from __future__ import annotations
 
@@ -7,13 +7,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 import json
 from itertools import count
-import os
 from pathlib import Path
 from threading import Event
 import time
 
 from .pipeline import _check_video_output_dir, export_scene_video, prepare_volume_scene
-from .cache_manager import CACHE_ROOT
+from .cache_manager import workbench_cache_root
 from .project_io import atomic_write_json, load_project
 
 BatchProgress = Callable[[int, int, Path, str, str], None]
@@ -50,8 +49,7 @@ def _job_output_dir(root: Path, project: Path) -> Path:
 
 def _state_path(path: str | Path | None) -> Path:
     if path is None:
-        root = Path(os.environ.get("DEEPSPACE3D_WORKBENCH_CACHE", CACHE_ROOT))
-        path = root / "batch" / "queue_state.json"
+        path = workbench_cache_root() / "batch" / "queue_state.json"
     path = Path(path).expanduser().absolute()
     if path.resolve() != path or path.is_relative_to(Path("E:/photo_out/0-深空天体").resolve()):
         raise ValueError("队列状态文件需要可写的本地目录")

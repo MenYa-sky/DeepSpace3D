@@ -9,13 +9,13 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from deepspace3d import (
+from deepskycraft import (
     CameraPose, MultiplaneRenderConfig, StarField, WgpuMultiplaneRenderer, build_multiplane_nebula,
     build_nebula_canyon_path, default_camera_z, is_widefield_nebula, pipeline,
 )
-from deepspace3d.camera_paths import _poses_within_frustum
-from deepspace3d.multiplane_nebula import _srgb_to_linear
-from deepspace3d.renderers.wgpu_multiplane_renderer import _layer_mesh, _star_order
+from deepskycraft.camera_paths import _poses_within_frustum
+from deepskycraft.multiplane_nebula import _srgb_to_linear
+from deepskycraft.renderers.wgpu_multiplane_renderer import _layer_mesh, _star_order
 
 
 @pytest.fixture

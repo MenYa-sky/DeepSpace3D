@@ -11,9 +11,9 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from deepspace3d import GalleryTargetSpec, export_web_gallery
-from deepspace3d.pipeline import CameraExportConfig, VolumeSceneConfig, prepare_volume_scene
-from deepspace3d.web_export import WebExportConfig, export_web_bundle
+from deepskycraft import GalleryTargetSpec, export_web_gallery
+from deepskycraft.pipeline import CameraExportConfig, VolumeSceneConfig, prepare_volume_scene
+from deepskycraft.web_export import WebExportConfig, export_web_bundle
 
 
 DATA = {"manifest.json", "underlay.webp", "foreground.webp", "alpha.webp",

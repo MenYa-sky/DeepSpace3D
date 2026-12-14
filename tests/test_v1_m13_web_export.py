@@ -17,9 +17,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from deepspace3d.pipeline import CameraExportConfig, VolumeSceneConfig, prepare_volume_scene
-from deepspace3d.presets import PostProcessConfig, apply_post_process
-from deepspace3d.web_export import WebExportConfig, export_web_bundle
+from deepskycraft.pipeline import CameraExportConfig, VolumeSceneConfig, prepare_volume_scene
+from deepskycraft.presets import PostProcessConfig, apply_post_process
+from deepskycraft.web_export import WebExportConfig, export_web_bundle
 from web_browser import headless_browser
 
 FILES = {"scene.json", "index.html", "viewer.js", "stars.bin", "underlay.webp", "foreground.webp",
@@ -88,6 +88,7 @@ def test_assets_reconstruct_geometry_photometry_and_stars(scene, tmp_path):
         scene.stars.positions[mask], scene.stars.radii[mask], scene.stars.colors[mask]*scene.stars.intensities[mask,None])))
     index, viewer, readme = ((tmp_path / k).read_text("utf-8") for k in ("index.html", "viewer.js", "EMBED_README.txt"))
     assert 'src="viewer.js"' in index and 'getContext("webgl2"' in viewer
+    assert all("DeepSkyCraft" in text for text in (index, viewer, readme))
     assert "#version 300 es" in viewer and not re.search(r"(?:https?:)?//[\w.-]+\.[a-z]+", index+viewer)
     assert "<iframe" in readme and "python -m http.server" in readme
 
@@ -144,10 +145,10 @@ def test_protected_output_and_volume_engine(scene, r5_scene, tmp_path):
 def test_workbench_background_export(scene, r5_scene, tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     app = QApplication.instance() or QApplication([])
-    window = DeepSpaceWorkbench(cache_root=tmp_path / "cache")
+    window = DeepSkyCraftWorkbench(cache_root=tmp_path / "cache")
     try:
         button = window.web_export_button
         assert button.text() == "导出网页 3D 互动包" and not button.isEnabled()

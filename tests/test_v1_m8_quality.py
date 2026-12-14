@@ -9,11 +9,11 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
-from deepspace3d.contracts import CameraPose, SceneImageSet, default_camera_z
-from deepspace3d.hd_cloud import HdCloudConfig
-from deepspace3d.pipeline import _reconstruct_hd_cloud
-from deepspace3d.renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
-from deepspace3d.star_separation import _unblended_centers
+from deepskycraft.contracts import CameraPose, SceneImageSet, default_camera_z
+from deepskycraft.hd_cloud import HdCloudConfig
+from deepskycraft.pipeline import _reconstruct_hd_cloud
+from deepskycraft.renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
+from deepskycraft.star_separation import _unblended_centers
 from verify_m8 import bead_runs, inspect_residual, seam_gradient
 
 

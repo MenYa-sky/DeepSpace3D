@@ -10,7 +10,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     HdCloudConfig,
     HdCloudRenderConfig,
     NebulaDepthConfig,
@@ -21,7 +21,7 @@ from deepspace3d import (
     default_camera_z,
     estimate_nebula_depth_and_thickness,
 )
-from deepspace3d.nebula_depth import _guided_filter
+from deepskycraft.nebula_depth import _guided_filter
 
 
 def test_guided_depth_keeps_step_sharper_than_gaussian() -> None:

@@ -1,4 +1,4 @@
-"""Read and atomically write versioned DeepSpace3D projects."""
+"""Read and atomically write versioned DeepSkyCraft projects."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
-from .camera_paths import CAMERA_TEMPLATES, STARSHIP_ORBIT_RANGE
+from .camera_paths import CAMERA_TEMPLATES, CLOUD_CAMERAS, STARSHIP_ORBIT_RANGE
 from .nebula_depth import LocalEdit
 from .presets import PostProcessConfig
 from .video_export import resolve_output_dimensions
@@ -90,7 +90,7 @@ def load_project(path: str | Path) -> ProjectState:
 
     data = json.loads(Path(path).expanduser().read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != _SCHEMA_VERSION:
-        raise ValueError("Unsupported DeepSpace3D project version")
+        raise ValueError("Unsupported DeepSkyCraft project version")
     try:
         scene = dict(data["scene_config"])
         scene.setdefault("target_type", "auto")  # Version 1 projects can predate target selection.
@@ -119,7 +119,7 @@ def load_project(path: str | Path) -> ProjectState:
         state = ProjectState(VolumeSceneConfig(**scene), CameraExportConfig(**camera))
         _validate_settings(state)
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"Invalid DeepSpace3D project settings: {exc}") from exc
+        raise ValueError(f"Invalid DeepSkyCraft project settings: {exc}") from exc
     return state
 
 
@@ -129,6 +129,8 @@ def _validate_settings(state: ProjectState) -> None:
         raise ValueError("Unknown reconstruction engine or volume mode")
     if camera.camera_mode not in (*CAMERA_TEMPLATES, "cinematic", "interstellar"):
         raise ValueError("Unknown camera mode")
+    if camera.camera_mode in CLOUD_CAMERAS and scene.engine != "hd_cloud":
+        raise ValueError("云间漫游、云体穿行、穿云追光和沉浸穿云需要高清云层")
     numbers = (scene.depth_range, scene.cloud_thickness, camera.dolly_fraction, camera.duration_sec)
     if camera.orbit_deg is not None:
         numbers += (camera.orbit_deg,)

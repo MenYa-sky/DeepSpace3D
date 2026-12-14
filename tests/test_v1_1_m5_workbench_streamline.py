@@ -10,9 +10,9 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from deepspace3d import astro_catalog, pipeline
-from deepspace3d.nebula_depth import LocalEdit
-from deepspace3d.project_io import ProjectState, load_project, save_project
+from deepskycraft import astro_catalog, pipeline
+from deepskycraft.nebula_depth import LocalEdit
+from deepskycraft.project_io import ProjectState, load_project, save_project
 
 
 @pytest.fixture
@@ -33,10 +33,10 @@ def scene(photo):
 def window(tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     app = QApplication.instance() or QApplication([])
-    window = DeepSpaceWorkbench(cache_root=tmp_path / "cache")
+    window = DeepSkyCraftWorkbench(cache_root=tmp_path / "cache")
     window.show()
     app.processEvents()
     try:
@@ -95,7 +95,8 @@ def test_workbench_loads_legacy_camera_and_scene_inputs(window, photo, tmp_path,
     assert workbench._job is None
     assert workbench._scene_config() == cfg
     assert [workbench.camera_mode.itemData(i) for i in range(workbench.camera_mode.count())] == [
-        "starship_voyage", "elliptical", "push_in", "breathe", "multi_focus",
+        "starship_voyage", "elliptical", "cloud_drift", "cloud_volume", "cloud_reveal", "cloud_immersion",
+        "push_in", "breathe", "multi_focus",
     ]
     assert workbench.camera_mode.currentData() == mapped
     if legacy == "dual_focus":
@@ -103,12 +104,14 @@ def test_workbench_loads_legacy_camera_and_scene_inputs(window, photo, tmp_path,
 
 
 def test_workbench_maps_legacy_target_profile(window, monkeypatch):
-    from deepspace3d.presets import TARGET_PROFILES
+    from deepskycraft.presets import TARGET_PROFILES
 
     workbench, _ = window
+    original_modes = [workbench.camera_mode.itemData(i) for i in range(workbench.camera_mode.count())]
     monkeypatch.setitem(TARGET_PROFILES, "remnant", replace(TARGET_PROFILES["remnant"], camera_mode="turntable"))
     workbench.target_type.setCurrentIndex(workbench.target_type.findData("remnant"))
-    assert workbench.camera_mode.currentData() == "elliptical" and workbench.camera_mode.count() == 5
+    assert workbench.camera_mode.currentData() == "elliptical"
+    assert [workbench.camera_mode.itemData(i) for i in range(workbench.camera_mode.count())] == original_modes
 
 
 def test_starship_preview_resizes_floating_planes_and_preserves_export_assets(scene, monkeypatch):
@@ -220,7 +223,7 @@ def test_preview_returns_while_cancelled_native_work_unwinds(scene, monkeypatch,
 
 @pytest.mark.parametrize("action", ["stop_preview", "close_preview", "close_build", "close_export"])
 def test_workbench_immediately_cancels_active_jobs(window, scene, photo, monkeypatch, action):
-    from deepspace3d.ui import workbench as ui
+    from deepskycraft.ui import workbench as ui
 
     workbench, app = window
     workbench._source_loaded(photo, *workbench._read_source_preview(photo))

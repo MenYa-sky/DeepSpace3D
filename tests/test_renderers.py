@@ -9,13 +9,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     RenderConfig,
     build_baseline_particle_cloud,
     build_return_flythrough_path,
     load_sample_dir,
 )
-from deepspace3d.renderers import ModernGLRenderer, WgpuRenderer
+from deepskycraft.renderers import ModernGLRenderer, WgpuRenderer
 
 
 def test_moderngl_and_wgpu_match_on_same_scene() -> None:

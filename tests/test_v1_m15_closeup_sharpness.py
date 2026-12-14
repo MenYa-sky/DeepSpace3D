@@ -10,11 +10,11 @@ from PIL import Image
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from deepspace3d import pipeline
-from deepspace3d.camera_paths import build_safe_cinematic_path
-from deepspace3d.hd_cloud import HdCloudConfig, build_hd_nebula_cloud
-from deepspace3d.renderers import wgpu_hd_cloud_renderer as hd
-from deepspace3d.web_export import export_web_bundle
+from deepskycraft import pipeline
+from deepskycraft.camera_paths import build_safe_cinematic_path
+from deepskycraft.hd_cloud import HdCloudConfig, build_hd_nebula_cloud
+from deepskycraft.renderers import wgpu_hd_cloud_renderer as hd
+from deepskycraft.web_export import export_web_bundle
 
 
 def _texture(height=192, width=288):
@@ -66,10 +66,10 @@ def test_main_slice_closeup_and_home_identity(count, monkeypatch):
 
 @pytest.mark.parametrize("vram,edge", [(12, 3200), (8, 3200), (7.99, 2400), (None, 2400)])
 def test_hd_working_edge(vram, edge, monkeypatch):
-    monkeypatch.delenv("DEEPSPACE3D_HD_WORKING_EDGE", raising=False)
+    monkeypatch.delenv("DEEPSKYCRAFT_HD_WORKING_EDGE", raising=False)
     monkeypatch.setattr(pipeline, "gpu_vram_gb", lambda: vram)
     assert pipeline._hd_working_edge() == edge
-    monkeypatch.setenv("DEEPSPACE3D_HD_WORKING_EDGE", "128")
+    monkeypatch.setenv("DEEPSKYCRAFT_HD_WORKING_EDGE", "128")
     assert pipeline._hd_working_edge() == 128
 
 
@@ -99,10 +99,10 @@ def test_explore_settles_cancels_and_reuses_gpu(scene, tmp_path, monkeypatch):
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui import workbench
+    from deepskycraft.ui import workbench
 
     app = QApplication.instance() or QApplication([])
-    window = workbench.DeepSpaceWorkbench(cache_root=tmp_path / "cache")
+    window = workbench.DeepSkyCraftWorkbench(cache_root=tmp_path / "cache")
     calls = []
     render = hd.WgpuHdCloudRenderer.render_frame
 

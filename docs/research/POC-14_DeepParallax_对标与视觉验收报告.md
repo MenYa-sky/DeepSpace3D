@@ -44,7 +44,7 @@
 
 ## 3. 与 DeepParallax Studio 逐项对标
 
-| 对标维度 | DeepParallax Studio（商业闭源基准） | 本项目 `deepspace3d`（POC 最终版） | 当前结论与差距 |
+| 对标维度 | DeepParallax Studio（商业闭源基准） | 本项目 DeepSkyCraft（POC 最终版） | 当前结论与差距 |
 | --- | --- | --- | --- |
 | **推近画质与细丝锐度** | 高清纹理 + Cloud thickness 多采样展开，推近保持照片锐度 | 2400px 全分辨率 GPU 纹理 + 16+8 层多切片云厚 + $-\ln(1-v)$ 保色混合，4K 首帧 PSNR 37.04 dB（1080p 43.48 dB） | **已达标（相近水平）** |
 | **星云立体感与暗尘埃** | 支持亮度/窄带/色彩规则 + 人工深度雕刻（Bump dark / Spherize / Brush） | 自动 Guided Filter 边缘保持 + 冷暖色彩分层 + 恒星密度骤降尘埃前推；已有 `LocalEdit` 底层接口，但工作台尚未开放交互式笔刷雕刻 | **自动生成已达标；交互雕刻待 V1.0 补齐** |

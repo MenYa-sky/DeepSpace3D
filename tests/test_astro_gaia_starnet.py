@@ -19,9 +19,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import astro_catalog as astro
-from deepspace3d import star_separation as separation
-from deepspace3d.contracts import SceneImageSet
+from deepskycraft import astro_catalog as astro
+from deepskycraft import star_separation as separation
+from deepskycraft.contracts import SceneImageSet
 
 PROJECT = ROOT
 LOCAL_ASTAP = ROOT / "tools/astap/astap_cli.exe"
@@ -53,7 +53,7 @@ def test_find_astap_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     installed = tmp_path / "astap.exe"
     for exe in (explicit, environment, on_path, installed):
         exe.touch()
-    monkeypatch.setenv("DEEPSPACE3D_ASTAP_EXE", str(environment))
+    monkeypatch.setenv("DEEPSKYCRAFT_ASTAP_EXE", str(environment))
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(astro, "_PROJECT_ASTAP", project_tool)
     monkeypatch.setattr(astro.shutil, "which", lambda name: str(on_path) if name == "astap_cli" else None)
@@ -66,7 +66,7 @@ def test_find_astap_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert astro.find_astap_executable() == cli
     monkeypatch.chdir(tmp_path.parent)
     monkeypatch.setattr(astro, "_PROJECT_ASTAP", tmp_path / "missing")
-    monkeypatch.delenv("DEEPSPACE3D_ASTAP_EXE")
+    monkeypatch.delenv("DEEPSKYCRAFT_ASTAP_EXE")
     assert astro.find_astap_executable() == on_path
     monkeypatch.setattr(astro.shutil, "which", lambda name: None)
     assert astro.find_astap_executable() == installed
@@ -159,7 +159,7 @@ def test_gaia_cone_cache_and_query(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         calls.append(" ".join(query.split()))
         return SimpleNamespace(get_results=lambda: table if len(calls) == 1 else table[:0])
 
-    monkeypatch.delenv("DEEPSPACE3D_GAIA_TAP_URL", raising=False)
+    monkeypatch.delenv("DEEPSKYCRAFT_GAIA_TAP_URL", raising=False)
     monkeypatch.setitem(sys.modules, "astroquery.gaia", SimpleNamespace(Gaia=SimpleNamespace(launch_job_async=launch)))
     cone = astro.GaiaCone(314.0, 44.0, 0.5)
     cache = astro.GaiaCatalogCache(tmp_path / "gaia")
@@ -234,7 +234,7 @@ def test_starnet_cli_round_trip_and_separation(tmp_path: Path, monkeypatch: pyte
     starless = run_cli(composite, executable, cache_dir=cache)
     assert starless.dtype == np.float32 and starless.shape == composite.shape
     np.testing.assert_allclose(starless[25, 16], [0.12, 0.09, 0.18], atol=1 / 65535)
-    monkeypatch.setenv("DEEPSPACE3D_STARNET_CLI", str(executable))
+    monkeypatch.setenv("DEEPSKYCRAFT_STARNET_CLI", str(executable))
     assert separation.find_starnet_cli() == executable
     monkeypatch.setattr(separation, "run_starnet_cli", lambda image, cli: run_cli(image, cli, cache_dir=cache))
     wcs = _test_wcs()
@@ -257,7 +257,7 @@ def test_starnet_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ava
     executable = tmp_path / "starnet++.exe"
     if available:
         executable.touch()
-    monkeypatch.delenv("DEEPSPACE3D_STARNET_CLI", raising=False)
+    monkeypatch.delenv("DEEPSKYCRAFT_STARNET_CLI", raising=False)
     monkeypatch.setattr(separation.shutil, "which", lambda name: None)
     assert separation.find_starnet_cli(executable) == (executable if available else None)
     launches = []
@@ -358,8 +358,8 @@ def test_live_astap_original_photo(tmp_path, filename, scale):
 
 
 def test_live_gaia_ngc7000(ngc7000_solution) -> None:
-    if os.environ.get("DEEPSPACE3D_TEST_GAIA_LIVE") != "1":
-        pytest.skip("Set DEEPSPACE3D_TEST_GAIA_LIVE=1 to query the real Gaia DR3 archive")
+    if os.environ.get("DEEPSKYCRAFT_TEST_GAIA_LIVE") != "1":
+        pytest.skip("Set DEEPSKYCRAFT_TEST_GAIA_LIVE=1 to query the real Gaia DR3 archive")
     solved = ngc7000_solution
     cone = astro.GaiaCone(solved.ra_center_deg, solved.dec_center_deg, solved.fov_radius_deg)
     cache = astro.GaiaCatalogCache(PROJECT / ".cache/gaia")

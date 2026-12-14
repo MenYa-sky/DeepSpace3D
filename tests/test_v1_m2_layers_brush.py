@@ -13,9 +13,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import LocalEdit, apply_local_edits_to_scene, render_auxiliary_view
-from deepspace3d import pipeline, star_separation
-from deepspace3d.pipeline import CameraExportConfig, VolumeSceneConfig, prepare_volume_scene, render_single_preview_frame
+from deepskycraft import LocalEdit, apply_local_edits_to_scene, render_auxiliary_view
+from deepskycraft import pipeline, star_separation
+from deepskycraft.pipeline import CameraExportConfig, VolumeSceneConfig, prepare_volume_scene, render_single_preview_frame
 
 
 @pytest.fixture
@@ -160,11 +160,11 @@ def test_offscreen_workbench_layers_and_auxiliary_views(sample_layers, monkeypat
     from PySide6.QtCore import QEventLoop, QMimeData, QPoint, QPointF, Qt, QTimer, QUrl
     from PySide6.QtGui import QDragEnterEvent, QDropEvent, QImage
     from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     sample, _, _ = sample_layers
     app = QApplication.instance() or QApplication([])
-    window = DeepSpaceWorkbench()
+    window = DeepSkyCraftWorkbench()
     window.show()
     app.processEvents()
     left = Qt.MouseButton.LeftButton
@@ -241,13 +241,13 @@ def test_launch_ui_script_opens_workbench(monkeypatch, tmp_path, linked):
     sample = tmp_path / "nebula.jpg"
     if linked:
         Image.new("RGB", (128, 96), (24, 12, 36)).save(sample)
-    monkeypatch.setenv("DEEPSPACE3D_WORKBENCH_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("DEEPSKYCRAFT_WORKBENCH_CACHE", str(tmp_path / "cache"))
     args = ["--sample", str(sample), "--out-dir", str(tmp_path)] if linked else []
     monkeypatch.setattr(sys, "argv", ["launch_ui.py", *args])
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui import workbench
+    from deepskycraft.ui import workbench
 
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(workbench, "QApplication", lambda _: app)
@@ -256,7 +256,7 @@ def test_launch_ui_script_opens_workbench(monkeypatch, tmp_path, linked):
 
     def close_window():
         for window in app.topLevelWidgets():
-            if isinstance(window, workbench.DeepSpaceWorkbench) and window.isVisible():
+            if isinstance(window, workbench.DeepSkyCraftWorkbench) and window.isVisible():
                 if linked and window._job is not None:
                     QTimer.singleShot(20, close_window)
                     return

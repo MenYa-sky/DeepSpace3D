@@ -8,11 +8,11 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from deepspace3d import (
+from deepskycraft import (
     CameraPose, GaussianCloudConfig, GaussianNebulaCloud, GaussianRenderConfig, StarField,
     WgpuGaussianRenderer, augment_starship_corridor_starfield, build_gaussian_cloud,
 )
-from deepspace3d import astro_catalog as astro
+from deepskycraft import astro_catalog as astro
 
 
 def _photo(h=180, w=480):

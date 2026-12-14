@@ -1,4 +1,4 @@
-"""Unified data contracts, camera math, and renderer interface for DeepSpace 3D (POC-03).
+"""Unified data contracts, camera math, and renderer interface for DeepSkyCraft (POC-03).
 
 Coordinate convention (right-handed):
 - +X: right, +Y: up, +Z: toward the camera.

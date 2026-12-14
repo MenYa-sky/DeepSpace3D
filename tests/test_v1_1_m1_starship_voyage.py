@@ -11,12 +11,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     ProjectState, StarField, VolumeGridConfig, augment_starship_corridor_starfield, build_camera_template,
     build_nebula_volume, build_starship_voyage_path, load_project, save_project,
 )
-from deepspace3d import pipeline
-from deepspace3d.camera_paths import STARSHIP_APPROACH_END, STARSHIP_ORBIT_END
+from deepskycraft import pipeline
+from deepskycraft.camera_paths import STARSHIP_APPROACH_END, STARSHIP_ORBIT_END
 
 
 def test_galaxy_disk_lifts_the_minor_axis_and_thickens_the_bulge():
@@ -182,10 +182,10 @@ def test_offscreen_workbench_switches_mode_and_renders_current_frame(hd_scene, t
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui import workbench
+    from deepskycraft.ui import workbench
 
     app = QApplication.instance() or QApplication([])
-    window = workbench.DeepSpaceWorkbench(cache_root=tmp_path / "cache")
+    window = workbench.DeepSkyCraftWorkbench(cache_root=tmp_path / "cache")
     try:
         config, scene = hd_scene
         window.sample_path = config.sample_path

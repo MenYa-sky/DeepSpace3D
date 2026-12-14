@@ -9,7 +9,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     CameraPose,
     ParticleCloud,
     RenderConfig,
@@ -19,9 +19,9 @@ from deepspace3d import (
     default_camera_z,
     load_sample_dir,
 )
-from deepspace3d.renderers import WgpuRenderer
-from deepspace3d.star_separation import separate_stars_and_nebula
-from deepspace3d.volumetric_nebula import VolumetricNebulaConfig, build_volumetric_nebula
+from deepskycraft.renderers import WgpuRenderer
+from deepskycraft.star_separation import separate_stars_and_nebula
+from deepskycraft.volumetric_nebula import VolumetricNebulaConfig, build_volumetric_nebula
 
 
 def test_separation_preserves_a_bright_filament_and_accepts_supplied_layers() -> None:

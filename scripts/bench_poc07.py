@@ -14,14 +14,14 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     RenderConfig,
     RenderStats,
     build_baseline_particle_cloud,
     build_return_flythrough_path,
     load_sample_dir,
 )
-from deepspace3d.renderers import ModernGLRenderer, WgpuRenderer
+from deepskycraft.renderers import ModernGLRenderer, WgpuRenderer
 
 
 def run_backend(renderer_cls, cloud, path, config: RenderConfig, out_dir: Path) -> tuple[RenderStats, dict[int, np.ndarray], str]:

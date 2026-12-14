@@ -7,11 +7,11 @@ import pytest
 from PySide6.QtCore import QEventLoop, QPoint, QTimer
 from PySide6.QtGui import QTextLayout
 from PySide6.QtTest import QSignalSpy
-from PySide6.QtWidgets import QApplication, QFileDialog, QScrollArea, QToolButton
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QScrollArea, QToolButton
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from deepspace3d.ui.workbench import DeepSpaceWorkbench
+from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
 SAMPLE = ROOT / "datasets/samples/ngc7000"
 CAPTURES = ROOT / "outputs/v1_m18_ui_verify"
@@ -21,7 +21,7 @@ CAPTURES = ROOT / "outputs/v1_m18_ui_verify"
 def window(tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
-    window = DeepSpaceWorkbench(cache_root=tmp_path)
+    window = DeepSkyCraftWorkbench(cache_root=tmp_path)
     window.show()
     app.processEvents()
     try:
@@ -34,6 +34,8 @@ def window(tmp_path, monkeypatch):
 @pytest.mark.parametrize("width,height", [(1400, 860), (1280, 760), (1160, 720)])
 def test_drawer_navigation_and_pinned_build(window, width, height):
     window.resize(width, height)
+    assert "DeepSkyCraft" in window.windowTitle()
+    assert window.findChild(QLabel, "wordmark").text() == "DeepSkyCraft"
     for step, title in enumerate(("素材与重建", "运镜与调色", "导出与批量")):
         window.step_buttons.button(step).click()
         if step == 1:

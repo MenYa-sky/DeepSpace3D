@@ -16,7 +16,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     ASPECT_PRESETS,
     CAMERA_TEMPLATES,
     CameraPath,
@@ -40,11 +40,11 @@ from deepspace3d import (
     resolve_output_dimensions,
     save_depth_diagnostics,
 )
-from deepspace3d.camera_paths import _crop_camera_path, build_nasa_flythrough_path
-from deepspace3d.renderers import WgpuRenderer
-from deepspace3d.volumetric_nebula import build_volumetric_nebula
+from deepskycraft.camera_paths import _crop_camera_path, build_nasa_flythrough_path
+from deepskycraft.renderers import WgpuRenderer
+from deepskycraft.volumetric_nebula import build_volumetric_nebula
 
-from deepspace3d.pipeline import (
+from deepskycraft.pipeline import (
     CameraExportConfig,
     PreparedVolumeScene,
     _MAX_VOLUME_WORKING_EDGE,
@@ -59,8 +59,8 @@ from deepspace3d.pipeline import (
     _save_png,
     _scale_wcs,
 )
-from deepspace3d.project_io import atomic_write_json
-from deepspace3d.video_export import _crop_fractions, _even_pixels
+from deepskycraft.project_io import atomic_write_json
+from deepskycraft.video_export import _crop_fractions, _even_pixels
 
 _LUMA_BT709 = np.array([[0.2126, 0.7152, 0.0722]], dtype=np.float32)
 _DEFAULT_RENDER_LONG_EDGE = 1440

@@ -9,10 +9,10 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from deepspace3d import pipeline, stereo_export
-from deepspace3d.cache_manager import cache_usage, clean_reproducible_cache
-from deepspace3d.project_io import ProjectState, autosave_path, load_recoverable_session, save_project
-from deepspace3d.video_export import transcode_share_video
+from deepskycraft import pipeline, stereo_export
+from deepskycraft.cache_manager import cache_usage, clean_reproducible_cache
+from deepskycraft.project_io import ProjectState, autosave_path, load_recoverable_session, save_project
+from deepskycraft.video_export import transcode_share_video
 
 
 def _photo(path):

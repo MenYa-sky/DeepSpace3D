@@ -9,12 +9,12 @@ from PIL import Image
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from deepspace3d import pipeline
-from deepspace3d.camera_paths import pose_stays_within_frustum, sample_focus_arc
-from deepspace3d.contracts import default_camera_z
-from deepspace3d.free_explore import FreeExploreCamera
-from deepspace3d.pipeline import CameraExportConfig, VolumeSceneConfig
-from deepspace3d.project_io import ProjectState, load_project, save_project
+from deepskycraft import pipeline
+from deepskycraft.camera_paths import pose_stays_within_frustum, sample_focus_arc
+from deepskycraft.contracts import default_camera_z
+from deepskycraft.free_explore import FreeExploreCamera
+from deepskycraft.pipeline import CameraExportConfig, VolumeSceneConfig
+from deepskycraft.project_io import ProjectState, load_project, save_project
 
 
 POINTS = ((-0.38, -0.12), (0.38, -0.12), (0.25, 0.32))
@@ -132,10 +132,10 @@ def test_soft_walls_slide_and_all_four_edges_stay_covered(scene):
 def window(photo, scene, tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     app = QApplication.instance() or QApplication([])
-    w = DeepSpaceWorkbench(cache_root=tmp_path)
+    w = DeepSkyCraftWorkbench(cache_root=tmp_path)
     w.show()
     assert not w.explore_button.isEnabled()
     w._source_loaded(photo, scene.reference_preview)

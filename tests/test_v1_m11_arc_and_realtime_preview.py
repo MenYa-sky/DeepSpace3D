@@ -8,8 +8,8 @@ from PIL import Image
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from deepspace3d.camera_paths import build_camera_template, pose_stays_within_frustum, sample_focus_arc
-from deepspace3d.pipeline import CameraExportConfig, VolumeSceneConfig, prepare_volume_scene, render_preview_sequence
+from deepskycraft.camera_paths import build_camera_template, pose_stays_within_frustum, sample_focus_arc
+from deepskycraft.pipeline import CameraExportConfig, VolumeSceneConfig, prepare_volume_scene, render_preview_sequence
 
 
 POINTS = ((-0.48, -0.25), (0.43, -0.22), (0.35, 0.36), (-0.42, 0.28),
@@ -113,10 +113,10 @@ def test_dwell_angular_motion_is_slow_and_free_of_repeated_reversals(mode, n):
 def test_offscreen_dashed_arc_and_real_time_timer(tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.ui import workbench
+    from deepskycraft.ui import workbench
 
     app = QApplication.instance() or QApplication([])
-    window = workbench.DeepSpaceWorkbench(cache_root=tmp_path)
+    window = workbench.DeepSkyCraftWorkbench(cache_root=tmp_path)
     try:
         canvas = window.preview
         canvas.resize(600, 400)

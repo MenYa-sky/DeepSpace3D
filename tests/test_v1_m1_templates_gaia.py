@@ -14,12 +14,12 @@ import requests
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     CAMERA_TEMPLATES, CameraPose, build_camera_template, build_safe_cinematic_path, default_camera_z,
     estimate_salient_focus, estimate_secondary_focus,
 )
-from deepspace3d import astro_catalog as astro
-from deepspace3d.camera_paths import pose_stays_within_frustum
+from deepskycraft import astro_catalog as astro
+from deepskycraft.camera_paths import pose_stays_within_frustum
 
 
 @pytest.mark.parametrize("ray_aligned", [False, True])
@@ -37,7 +37,7 @@ def test_cinematic_templates_close_exactly_and_keep_all_four_corners(ray_aligned
         name: build_camera_template(
             name, focus_b_xy=b, photo_aspect=aspect if ray_aligned and name != "elliptical" else None, **opts,
         )
-        for name in CAMERA_TEMPLATES if name not in ("turntable", "starship_voyage")
+        for name in CAMERA_TEMPLATES if name not in ("turntable", "starship_voyage", "cloud_drift", "cloud_volume", "cloud_reveal", "cloud_immersion")
     }
     home = CameraPose((0.0, 0.0, camera_z), (0.0, 0.0, 0.0))
     for path in paths.values():
@@ -79,7 +79,7 @@ def test_secondary_focus_finds_the_other_colorful_feature() -> None:
 @pytest.mark.parametrize("primary_error", ["http", "html", "xml"])
 def test_gaia_tap_falls_back_and_caches(tmp_path, monkeypatch, capsys, primary_error) -> None:
     esa, aip, _ = astro._GAIA_TAP_ENDPOINTS
-    monkeypatch.setenv("DEEPSPACE3D_GAIA_TAP_URL", esa + "/")
+    monkeypatch.setenv("DEEPSKYCRAFT_GAIA_TAP_URL", esa + "/")
     source_id = 9007199254740993
     payload = BytesIO()
     Table({
@@ -125,11 +125,11 @@ def test_offscreen_workbench_picks_both_foci_and_renders(tmp_path, monkeypatch) 
     from PySide6.QtCore import QEventLoop, QPoint, Qt, QTimer
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
-    from deepspace3d.pipeline import prepare_volume_scene
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.pipeline import prepare_volume_scene
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     app = QApplication.instance() or QApplication([])
-    window = DeepSpaceWorkbench()
+    window = DeepSkyCraftWorkbench()
     window.show()
     try:
         photo = np.rint(_two_ridges() * 255).astype(np.uint8)

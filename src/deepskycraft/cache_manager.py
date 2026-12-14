@@ -9,8 +9,14 @@ from pathlib import Path
 import re
 import stat
 
+from ._env import setting
+
 CACHE_LIMIT = 5_000_000_000
 CACHE_ROOT = Path(__file__).resolve().parents[2] / ".cache"
+
+
+def workbench_cache_root() -> Path:
+    return Path(setting("WORKBENCH_CACHE") or CACHE_ROOT)
 
 
 @dataclass(frozen=True)

@@ -15,21 +15,21 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import pipeline
-from deepspace3d.astro_catalog import resolve_target_hint
-from deepspace3d.camera_paths import pose_stays_within_frustum
-from deepspace3d.contracts import default_camera_z
-from deepspace3d.cache_manager import cache_usage, clean_reproducible_cache
-from deepspace3d.nebula_depth import LocalEdit
-from deepspace3d.pipeline import (
+from deepskycraft import pipeline
+from deepskycraft.astro_catalog import resolve_target_hint
+from deepskycraft.camera_paths import pose_stays_within_frustum
+from deepskycraft.contracts import default_camera_z
+from deepskycraft.cache_manager import cache_usage, clean_reproducible_cache
+from deepskycraft.nebula_depth import LocalEdit
+from deepskycraft.pipeline import (
     build_camera_path_for_scene,
     CameraExportConfig, VolumeSceneConfig, apply_local_edits_to_scene, export_intermediate_maps,
     inspect_scene_quality, prepare_volume_scene, render_auxiliary_view, render_camera_route,
 )
-from deepspace3d.presets import PostProcessConfig, apply_post_process
-from deepspace3d.project_io import ProjectState, autosave_path, load_project, save_project
-from deepspace3d.user_presets import UserPresets
-from deepspace3d.video_export import resolve_output_dimensions
+from deepskycraft.presets import PostProcessConfig, apply_post_process
+from deepskycraft.project_io import ProjectState, autosave_path, load_project, save_project
+from deepskycraft.user_presets import UserPresets
+from deepskycraft.video_export import resolve_output_dimensions
 
 
 @pytest.mark.parametrize("ratio, expected", [
@@ -237,11 +237,11 @@ def test_workbench_workflows(source, tmp_path, monkeypatch, preset_path):
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication, QInputDialog
     from PySide6.QtTest import QTest
-    from deepspace3d.ui.workbench import DeepSpaceWorkbench
+    from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     app = QApplication.instance() or QApplication([])
     root = tmp_path / "cache"
-    window = DeepSpaceWorkbench(cache_root=root, preset_path=preset_path)
+    window = DeepSkyCraftWorkbench(cache_root=root, preset_path=preset_path)
     def wait_job(w):
         loop = QEventLoop()
         w._job.finished.connect(loop.quit)
@@ -301,7 +301,7 @@ def test_workbench_workflows(source, tmp_path, monkeypatch, preset_path):
         window.temperature.setValue(-23)
     finally:
         window.close()
-    restored = DeepSpaceWorkbench(cache_root=root, preset_path=preset_path)
+    restored = DeepSkyCraftWorkbench(cache_root=root, preset_path=preset_path)
     try:
         assert not restored.restore_session_button.isHidden()
         restored.restore_session_button.click()

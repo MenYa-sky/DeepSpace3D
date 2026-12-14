@@ -9,7 +9,6 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 import logging
 import math
-import os
 from pathlib import Path
 import stat
 from tempfile import NamedTemporaryFile
@@ -20,15 +19,19 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from ._env import setting
 from .astro_catalog import (
     GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaCatalogCache, GaiaCone, HipparcosCatalogCache,
     _scale_wcs, check_cancelled, query_gaia_dr3_cone, query_hipparcos_cone, query_widefield_catalog_stars, resolve_target_hint, solve_image_wcs,
 )
 from .camera_paths import (
     CAMERA_TEMPLATES,
+    CLOUD_CAMERAS,
+    REVEAL_CAMERAS,
     STARSHIP_ORBIT_RANGE,
     _crop_camera_path,
     build_camera_template,
+    build_cloud_drift_path,
     build_interstellar_flythrough_path,
     build_isolated_orbit_path,
     build_nebula_canyon_path,
@@ -42,6 +45,11 @@ from .camera_paths import (
     validate_focus_bows,
 )
 from .contracts import CameraPath, CameraPose, SceneImageSet, StarField, default_camera_z, look_at, perspective
+from .cloud_drift import build_drift_field, drift_composition, drift_stars, recover_cloud_detail
+from .local_volume import reconstruct_volume
+from .cloud_detail import PhotoSource, build_detail
+from .cloud_lighting import illuminate_volume
+from .reveal_path import RevealPlan, luminous_focus, plan_reveal
 from .hd_cloud import HdCloudConfig, HdNebulaCloud, build_hd_nebula_cloud
 from .hardware import gpu_vram_gb
 from .io_loader import _find_layer, load_image_rgb_float32
@@ -73,9 +81,9 @@ Progress = Callable[[int, int, str], None]
 
 def _hd_working_edge() -> int:
     """Cap the HD texture budget, optionally lower it for a test or preview build."""
-    cap = int(os.getenv("DEEPSPACE3D_HD_WORKING_EDGE", "3200"))
+    cap = int(setting("HD_WORKING_EDGE", "3200"))
     if cap < 1:
-        raise ValueError("DEEPSPACE3D_HD_WORKING_EDGE must be positive")
+        raise ValueError("DEEPSKYCRAFT_HD_WORKING_EDGE must be positive")
     if cap <= _MAX_VOLUME_WORKING_EDGE:
         return cap
     return min(cap, 3200) if (gpu_vram_gb() or 0) >= 8 else _MAX_VOLUME_WORKING_EDGE
@@ -135,7 +143,7 @@ class CameraExportConfig:
             if self.orbit_deg is not None and not STARSHIP_ORBIT_RANGE[0] <= self.orbit_deg <= STARSHIP_ORBIT_RANGE[1]:
                 raise ValueError("Starship sweep must be in [15, 60] degrees")
         elif self.orbit_deg is None:
-            object.__setattr__(self, "orbit_deg", 14.0)
+            object.__setattr__(self, "orbit_deg", 27.0 if self.camera_mode in REVEAL_CAMERAS else 14.0)
         validate_focus_bows(self.focus_arc_bows)
         if len(self.focus_points) > 6 or any(
             len(p) != 2 or not all(map(math.isfinite, p)) for p in self.focus_points
@@ -182,6 +190,12 @@ class PreparedVolumeScene:
     _reflection_source: tuple[StarField, StarSpriteAtlas] | None = field(default=None, repr=False, compare=False)
     _starship_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     _starship_cached: PreparedVolumeScene | None = field(default=None, init=False, repr=False, compare=False)
+    _drift_cached: PreparedVolumeScene | None = field(default=None, init=False, repr=False, compare=False)
+    _volume_cached: PreparedVolumeScene | None = field(default=None, init=False, repr=False, compare=False)
+    _lit_cached: PreparedVolumeScene | None = field(default=None, init=False, repr=False, compare=False)
+    _immersion_cached: PreparedVolumeScene | None = field(default=None, init=False, repr=False, compare=False)
+    _detail_source: PhotoSource | None = field(default=None, repr=False, compare=False)
+    _reveal_plan: tuple[tuple, RevealPlan] | None = field(default=None, init=False, repr=False, compare=False)
     _starship_preview_cached: tuple[int, PreparedVolumeScene] | None = field(
         default=None, init=False, repr=False, compare=False,
     )
@@ -198,7 +212,23 @@ class PreparedVolumeScene:
             self.starless_working is not None and is_widefield_nebula(self.starless_working, self.resolved_target_type)
         )
 
+    @cached_property
+    def _drift_composition(self):
+        if self.starless_working is None:
+            return self.auto_focus_xy, (1., 0.)
+        return drift_composition(self.starless_working, self.resolved_target_type, self.auto_focus_xy)
+
+    @cached_property
+    def _reveal_focus(self) -> tuple[float, float]:
+        if self.starless_working is None:
+            return self.auto_focus_xy
+        return luminous_focus(self.starless_working, self.auto_focus_xy)
+
     def default_camera_focus(self, camera_mode: str) -> tuple[float, float]:
+        if camera_mode in REVEAL_CAMERAS:
+            return self._reveal_focus
+        if camera_mode in CLOUD_CAMERAS:
+            return self._drift_composition[0]
         return self._starship_focus if camera_mode == "starship_voyage" else self.auto_focus_xy
 
     @property
@@ -583,6 +613,7 @@ def prepare_volume_scene(
     path = Path(cfg.sample_path).expanduser().resolve()
     source, sample_starless, sample_stars = _volume_source_paths(path)
     working_edge = _hd_working_edge() if cfg.engine == "hd_cloud" else _MAX_VOLUME_WORKING_EDGE
+    detail_source = PhotoSource.capture(source) if cfg.engine == "hd_cloud" else None
     composite = load_image_rgb_float32(source, max_dim=working_edge)
     target = cfg.target_type
     if target == "auto":
@@ -601,6 +632,8 @@ def prepare_volume_scene(
         if layer is None:
             continue
         layer = Path(layer).expanduser().resolve()
+        if name == "starless" and cfg.engine == "hd_cloud":
+            detail_source = PhotoSource.capture(layer)
         rgb = load_image_rgb_float32(layer, max_dim=working_edge)
         if rgb.shape != composite.shape:
             shrinking = height <= rgb.shape[0] and width <= rgb.shape[1]
@@ -630,6 +663,7 @@ def prepare_volume_scene(
         scene, resolved_target_type=target, gaia_requested=cfg.use_gaia, single_image=not layers,
         residual_star_count=_count_residual_stars(scene.starless_working) if scene.engine == "hd_cloud" and not layers else 0,
         _sample_dir=path if path.is_dir() else None, _input_paths=tuple(input_paths),
+        _detail_source=detail_source if not layers or "starless" in layers else None,
     )
     _build_stage(4, "ready", on_progress, cancel_event)
     return scene
@@ -736,9 +770,10 @@ def _star_distance_view(scene: PreparedVolumeScene) -> np.ndarray:
 
 
 def render_camera_route(scene: PreparedVolumeScene, camera: CameraExportConfig, frame: np.ndarray,
-                        pose: CameraPose | None = None) -> np.ndarray:
+                        pose: CameraPose | None = None, *,
+                        prepared: tuple[CameraPath, tuple[float, float]] | None = None) -> np.ndarray:
     """Draw an oblique projection of the eye positions over the current photographic view."""
-    path, focus = build_camera_path_for_scene(scene, camera)
+    path, focus = prepared if prepared is not None else build_camera_path_for_scene(scene, camera)
     height, width = frame.shape[:2]
 
     def project(xy):
@@ -792,16 +827,16 @@ def render_auxiliary_view(scene: PreparedVolumeScene, view_kind: str) -> np.ndar
 
 
 def build_camera_path_for_scene(
-    scene: PreparedVolumeScene, cam_cfg: CameraExportConfig,
+    scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, *, cancel_event: threading.Event | None = None,
 ) -> tuple[CameraPath, tuple[float, float]]:
     """Resolve the focus and use the video aspect, including even-pixel rounding."""
     width, height = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
-    return _build_camera_path(scene, cam_cfg, width / height)
+    return _build_camera_path(scene, cam_cfg, width / height, cancel_event=cancel_event)
 
 
 def _build_camera_path(
     scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, aspect: float, *,
-    pullback_scale: float | None = None,
+    pullback_scale: float | None = None, cancel_event: threading.Event | None = None,
 ) -> tuple[CameraPath, tuple[float, float]]:
     if not math.isfinite(cam_cfg.duration_sec) or cam_cfg.duration_sec <= 0 or cam_cfg.fps < 1:
         raise ValueError("duration_sec and fps must be positive")
@@ -818,7 +853,35 @@ def _build_camera_path(
         focus = points[0]
     common = dict(num_frames=count, fps=cam_cfg.fps, fov_y_deg=volume.fov_y_deg, focus_xy=focus)
     _, framing_scale = _crop_fractions(scene.aspect, aspect)
-    if cam_cfg.camera_mode == "starship_voyage" and scene._widefield_starship:
+    if cam_cfg.camera_mode in REVEAL_CAMERAS:
+        check_cancelled(cancel_event)
+        key = (count, cam_cfg.fps, aspect, tuple(focus), cam_cfg.dolly_fraction, cam_cfg.orbit_deg)
+        cached = scene._reveal_plan
+        if cached is not None and cached[0] == key:
+            return cached[1].path, focus
+        fitted = _scene_for_camera(scene, "cloud_volume", cancel_event=cancel_event)
+        plan = plan_reveal(
+            fitted.volume.local_volume, **common, aspect=aspect, photo_aspect=scene.aspect,
+            framing_scale=framing_scale, dolly_fraction=cam_cfg.dolly_fraction,
+            orbit_deg=cam_cfg.orbit_deg, cancel_event=cancel_event, reflection=scene.resolved_target_type == "reflection",
+        )
+        check_cancelled(cancel_event)
+        object.__setattr__(scene, "_reveal_plan", (key, plan))
+        path = plan.path
+    elif cam_cfg.camera_mode in CLOUD_CAMERAS:
+        if not isinstance(volume, HdNebulaCloud) or scene.starless_working is None:
+            raise ValueError("云间漫游、云体穿行、穿云追光和沉浸穿云需要高清云层，请切换引擎后重新构建场景")
+        _, direction = (scene._drift_composition if cam_cfg.focus_xy is None else
+                        drift_composition(scene.starless_working, scene.resolved_target_type, focus, focus=focus))
+        h, w = volume.main_depth.shape
+        col = int(np.clip((1 + focus[0] / volume.aspect) * w / 2, 0, w - 1))
+        row = int(np.clip((1 - focus[1]) * h / 2, 0, h - 1))
+        path = build_cloud_drift_path(
+            **common, aspect=aspect, photo_aspect=scene.aspect, framing_scale=framing_scale,
+            dolly_fraction=cam_cfg.dolly_fraction, orbit_deg=cam_cfg.orbit_deg, direction=direction,
+            focus_z=0.18 * math.tanh(float(volume.main_depth[row, col]) / 0.25) + 0.08,
+        )
+    elif cam_cfg.camera_mode == "starship_voyage" and scene._widefield_starship:
         path = build_nebula_canyon_path(**common, sweep_deg=_camera_orbit_deg(scene, cam_cfg), aspect=scene.aspect)
         path = _crop_camera_path(path, framing_scale)
     elif cam_cfg.camera_mode == "starship_voyage":
@@ -905,6 +968,104 @@ def _scene_for_camera(
     preview_edge: int | None = None,
 ) -> PreparedVolumeScene:
     check_cancelled(cancel_event)
+    if camera_mode in REVEAL_CAMERAS:
+        grid = scene.volume.local_volume if isinstance(scene.volume, HdNebulaCloud) else None
+        immersive = camera_mode == "cloud_immersion"
+        if grid is not None and grid.illumination is not None and (grid.detail is not None) == immersive:
+            return scene
+        fitted = _scene_for_camera(scene, "cloud_volume", cancel_event=cancel_event)
+        cache = "_immersion_cached" if immersive else "_lit_cached"
+        while not fitted._starship_lock.acquire(timeout=0.02):
+            check_cancelled(cancel_event)
+        try:
+            check_cancelled(cancel_event)
+            if getattr(fitted, cache) is None:
+                start = time.perf_counter()
+                base = fitted.volume.local_volume
+                structure = base
+                if immersive:
+                    structure = reconstruct_volume(
+                        fitted.volume, fitted.resolved_target_type, multiscale=True, cancel_event=cancel_event,
+                    )
+                field = illuminate_volume(
+                    structure, fitted.stars, fitted.aspect, default_camera_z(fitted.volume.fov_y_deg),
+                    fitted.resolved_target_type, cancel_event=cancel_event,
+                )
+                if immersive:
+                    # Both lit cameras use the same planning grid. Drop the
+                    # temporary unlit material before fitting the native band.
+                    field = replace(field, illumination=replace(field.illumination, unlit=base))
+                    del structure
+                    detail = build_detail(
+                        fitted.volume.drift, fitted.resolved_target_type, fitted.volume.config.seed,
+                        source=fitted._detail_source, stars_image=fitted.stars_image, cancel_event=cancel_event,
+                    )
+                    field = replace(field, detail=detail)
+                check_cancelled(cancel_event)
+                lit = replace(fitted, volume=replace(fitted.volume, local_volume=field),
+                              build_volume_sec=fitted.build_volume_sec + time.perf_counter() - start)
+                object.__setattr__(fitted, cache, lit)
+            return getattr(fitted, cache)
+        finally:
+            fitted._starship_lock.release()
+    if camera_mode == "cloud_volume":
+        # Both shots share the repaired source and the very same star field.
+        # Resolve that dependency before taking the (non-reentrant) fit lock.
+        if isinstance(scene.volume, HdNebulaCloud) and scene.volume.local_volume is not None:
+            light = scene.volume.local_volume.illumination
+            if light is not None:
+                return replace(scene, volume=replace(scene.volume, local_volume=light.unlit))
+            return scene
+        drift = _scene_for_camera(scene, "cloud_drift", cancel_event=cancel_event)
+        while not drift._starship_lock.acquire(timeout=0.02):
+            check_cancelled(cancel_event)
+        try:
+            check_cancelled(cancel_event)
+            if drift._volume_cached is None:
+                start = time.perf_counter()
+                grid = reconstruct_volume(drift.volume, drift.resolved_target_type, cancel_event=cancel_event)
+                check_cancelled(cancel_event)
+                built = replace(drift, volume=replace(drift.volume, local_volume=grid),
+                                build_volume_sec=drift.build_volume_sec + time.perf_counter() - start)
+                object.__setattr__(drift, "_volume_cached", built)
+            return drift._volume_cached
+        finally:
+            drift._starship_lock.release()
+    if camera_mode == "cloud_drift":
+        if not isinstance(scene.volume, HdNebulaCloud) or scene.starless_working is None:
+            raise ValueError("云间漫游、云体穿行、穿云追光和沉浸穿云需要高清云层，请切换引擎后重新构建场景")
+        if scene.volume.local_volume is not None:
+            return replace(scene, volume=replace(scene.volume, local_volume=None))
+        if scene.volume.drift is not None:
+            return scene
+        # Material is independent of the lens and playback resolution.
+        # A rebuilt/edited scene gets its own lock and empty caches.
+        while not scene._starship_lock.acquire(timeout=0.02):
+            check_cancelled(cancel_event)
+        try:
+            check_cancelled(cancel_event)
+            if scene._drift_cached is None:
+                start = time.perf_counter()
+                rgb, sprites = scene.starless_working, scene.sprites
+                if (scene.single_image and scene.resolved_target_type in ("emission", "remnant", "reflection")
+                        and sprites is not None and len(sprites.star_indices)
+                        and scene.stars_image is not None and scene.star_peak_xy is not None):
+                    rgb, sprites = recover_cloud_detail(
+                        rgb, scene.stars_image, scene.star_peak_xy, scene.stars, sprites,
+                        default_camera_z(scene.volume.fov_y_deg), cancel_event=cancel_event,
+                        reflection=scene.resolved_target_type == "reflection",
+                    )
+                field = build_drift_field(rgb, scene.volume, scene.stars, scene.resolved_target_type,
+                                          cancel_event=cancel_event)
+                check_cancelled(cancel_event)
+                measured = None if scene._reflection_source is None else scene._reflection_source[0]
+                stars, sprites = drift_stars(scene.stars, sprites, scene.volume, field, measured=measured)
+                built = replace(scene, volume=replace(scene.volume, drift=field), stars=stars, sprites=sprites,
+                                build_volume_sec=scene.build_volume_sec + time.perf_counter() - start)
+                object.__setattr__(scene, "_drift_cached", built)
+            return scene._drift_cached
+        finally:
+            scene._starship_lock.release()
     if camera_mode == "starship_voyage" and not (
         isinstance(scene.volume, MultiplaneNebulaCloud)
         or (isinstance(scene.volume, HdNebulaCloud) and scene.volume.config.floating_sky_cut)
@@ -934,6 +1095,13 @@ def _preview_dimensions(video_w: int, video_h: int, long_edge: int) -> tuple[int
     return max(1, long_edge * video_w // video_h), long_edge
 
 
+def _exposure_config(config, path: CameraPath, index: int, immersive: bool):
+    """Use adjacent export poses even when a preview skips intermediate frames."""
+    if immersive and 0 < index < path.num_frames - 1:
+        return replace(config, shutter_poses=(path.poses[index - 1], path.poses[index + 1]))
+    return config
+
+
 def _render_preview_with_pose(
     scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, progress_t: float, preview_width: int = 960,
     *, cancel_event: threading.Event | None = None,
@@ -943,15 +1111,16 @@ def _render_preview_with_pose(
     check_cancelled(cancel_event)
     video_w, video_h = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
     video_aspect = video_w / video_h
-    path, focus = _build_camera_path(scene, cam_cfg, video_aspect)
+    path, focus = _build_camera_path(scene, cam_cfg, video_aspect, cancel_event=cancel_event)
     width, height = _preview_dimensions(video_w, video_h, preview_width)
-    pose = path.poses[round(progress_t * (path.num_frames - 1))]
+    index = round(progress_t * (path.num_frames - 1))
+    pose = path.poses[index]
     scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event)
     stars = _camera_stars(scene, cam_cfg.camera_mode)
     with preview_renderer(scene, stars, width, height, lightweight=False,
                           post_process=cam_cfg.post_process, camera_mode=cam_cfg.camera_mode,
                           cancel_event=cancel_event) as (renderer, config):
-        frame = renderer.render_frame(pose, config)
+        frame = renderer.render_frame(pose, _exposure_config(config, path, index, cam_cfg.camera_mode == "cloud_immersion"))
         check_cancelled(cancel_event)
     return _grade_frame(frame, cam_cfg.post_process, focus, pose, cam_cfg.camera_mode in ("dual_focus", "multi_focus")), pose
 
@@ -1004,7 +1173,7 @@ def render_preview_sequence(
             finally:
                 done.set()
 
-        threading.Thread(target=render, name="deepspace-preview", daemon=True).start()
+        threading.Thread(target=render, name="deepskycraft-preview", daemon=True).start()
         while not done.wait(0.02):
             check_cancelled(cancel_event)
         check_cancelled(cancel_event)
@@ -1018,16 +1187,20 @@ def _render_preview_sequence(
     on_progress: Progress | None, cancel_event: threading.Event | None,
 ) -> tuple[list[np.ndarray], float]:
     check_cancelled(cancel_event)
-    path, focus = build_camera_path_for_scene(scene, cam_cfg)
+    if on_progress and cam_cfg.camera_mode in REVEAL_CAMERAS:
+        on_progress(0, 1, "plan_reveal")
+    path, focus = build_camera_path_for_scene(scene, cam_cfg, cancel_event=cancel_event)
     video_w, video_h = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
     width, height = _preview_dimensions(video_w, video_h, preview_width)
     count = min(max_frames, max(20, round(cam_cfg.duration_sec * 12)))
     indices = np.rint(np.linspace(0, path.num_frames - 1, count)).astype(np.intp)
     check_cancelled(cancel_event)
     if on_progress:
-        on_progress(0, count, "upload")
+        on_progress(0, count, "lighting" if cam_cfg.camera_mode in REVEAL_CAMERAS else "upload")
     scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event, preview_edge=preview_width)
     check_cancelled(cancel_event)
+    if on_progress and cam_cfg.camera_mode in REVEAL_CAMERAS:
+        on_progress(0, count, "upload")
     stars = _camera_stars(scene, cam_cfg.camera_mode)
     check_cancelled(cancel_event)
     frames = []
@@ -1037,7 +1210,8 @@ def _render_preview_sequence(
         for done, index in enumerate(indices, start=1):
             check_cancelled(cancel_event)
             pose = path.poses[index]
-            frame = renderer.render_frame(pose, config)
+            exposure = _exposure_config(config, path, index, cam_cfg.camera_mode == "cloud_immersion")
+            frame = renderer.render_frame(pose, exposure)
             check_cancelled(cancel_event)
             frames.append(_grade_frame(frame, cam_cfg.post_process, focus, pose, moving_focus))
             check_cancelled(cancel_event)
@@ -1072,6 +1246,8 @@ def preview_renderer(scene: PreparedVolumeScene, stars: StarField, width: int, h
         textures = {}
         if scale < 1.0 and not native_textures:
             size = (max(1, round(photo_w * scale)), max(1, round(photo_h * scale)))
+            if volume.drift is not None:
+                textures["drift"] = volume.drift.resized(size)
             for name in ("underlay_rgb", "foreground_rgb", "foreground_alpha", "dust_transmittance",
                          "main_depth", "main_thickness", "front_depth", "front_thickness"):
                 check_cancelled(cancel_event)
@@ -1219,7 +1395,12 @@ def export_scene_video(
     out_dir = Path(cam_cfg.out_dir).expanduser().resolve()
     _check_video_output_dir(scene, out_dir)
     size = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
-    path, focus = _build_camera_path(scene, cam_cfg, size[0] / size[1])
+    if on_progress and cam_cfg.camera_mode in REVEAL_CAMERAS:
+        on_progress(0, 1, "plan_reveal")
+    path, focus = _build_camera_path(scene, cam_cfg, size[0] / size[1], cancel_event=cancel_event)
+    reveal = scene._reveal_plan
+    if on_progress and cam_cfg.camera_mode in REVEAL_CAMERAS:
+        on_progress(0, path.num_frames, "lighting")
     scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event)
     starship = cam_cfg.camera_mode == "starship_voyage"
     multiplane = isinstance(scene.volume, MultiplaneNebulaCloud)
@@ -1255,6 +1436,28 @@ def export_scene_video(
         hipparcos_matched_stars=scene.hipparcos_matched_stars,
         video_path=str(master),
     )
+    if isinstance(scene.volume, HdNebulaCloud) and scene.volume.local_volume is not None:
+        z, h, w, _ = scene.volume.local_volume.voxels.shape
+        metrics.update(local_volume_xyz=[w, h, z], inferred_hidden_regions=True)
+        detail = scene.volume.local_volume.detail
+        if detail is not None:
+            metrics.update(cloud_material=detail.target, detail_size=list(detail.bands.shape[1::-1]),
+                           native_detail_size=list(detail.native.shape[1::-1]) if detail.native.size > 1 else None,
+                           detail_supports=["cloud", "strand", "near"])
+        if cam_cfg.camera_mode in REVEAL_CAMERAS:
+            metrics["planned_orbit_deg"] = float(np.clip(cam_cfg.orbit_deg, -40., 40.))
+        light = scene.volume.local_volume.illumination
+        if light is not None:
+            metrics.update(
+                light_positions=[s.xyz for s in light.sources], scattering_g=[s.g for s in light.sources],
+                single_scattering_albedo=light.albedo, min_eye_z=min(p.eye[2] for p in path.poses),
+                min_fov_y=min(p.fov_y_deg for p in path.poses), max_fov_y=max(p.fov_y_deg for p in path.poses),
+            )
+            if reveal is not None and reveal[1].path is path:
+                plan = reveal[1]
+                metrics.update(reveal_direction=plan.direction, foreground_xy=plan.foreground_xy,
+                               candidate_count=plan.candidate_count,
+                               clearance_scale=plan.clearance_scale, predicted_visibility_gain=plan.visibility_gain)
     if cam_cfg.camera_mode == "starship_voyage":
         metrics.update(widefield_catalog_count=scene.widefield_catalog_count, photo_star_count=scene.photo_star_count)
     if multiplane:
@@ -1437,6 +1640,7 @@ def _render_volume_video(
     check_cancelled(cancel_event)
     height, width = reference.shape[:2]
     hd = isinstance(volume, HdNebulaCloud)
+    immersive = hd and volume.local_volume is not None and volume.local_volume.detail is not None
     multiplane = isinstance(volume, MultiplaneNebulaCloud)
     if hd:
         config = _hd_render_config(width, height, post_process, floating_mode=starship, photo_star_count=photo_star_count)
@@ -1474,7 +1678,7 @@ def _render_volume_video(
             for index, pose in enumerate(path.poses):
                 check_cancelled(cancel_event)
                 frame_start = time.perf_counter()
-                frame = renderer.render_frame(pose, config)
+                frame = renderer.render_frame(pose, _exposure_config(config, path, index, immersive))
                 frame_times.append(time.perf_counter() - frame_start)
                 frame = _grade_frame(frame, post_process, focus_xy, pose, dual_focus)
                 video.write_frame(frame)

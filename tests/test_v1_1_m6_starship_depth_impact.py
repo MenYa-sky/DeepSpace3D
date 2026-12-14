@@ -6,13 +6,13 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from deepspace3d import StarField, build_starship_voyage_path, pipeline
-from deepspace3d.camera_paths import STARSHIP_APPROACH_END, STARSHIP_ORBIT_END
-from deepspace3d.contracts import CameraPose, default_camera_z
-from deepspace3d.hd_cloud import HdCloudConfig, build_hd_nebula_cloud
-from deepspace3d.nebula_depth import NebulaDepthConfig, estimate_nebula_depth_and_thickness
-from deepspace3d.renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
-from deepspace3d.star_separation import augment_starship_corridor_starfield
+from deepskycraft import StarField, build_starship_voyage_path, pipeline
+from deepskycraft.camera_paths import STARSHIP_APPROACH_END, STARSHIP_ORBIT_END
+from deepskycraft.contracts import CameraPose, default_camera_z
+from deepskycraft.hd_cloud import HdCloudConfig, build_hd_nebula_cloud
+from deepskycraft.nebula_depth import NebulaDepthConfig, estimate_nebula_depth_and_thickness
+from deepskycraft.renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
+from deepskycraft.star_separation import augment_starship_corridor_starfield
 
 
 def test_dive_lens_and_grazing_pose_are_smooth_through_act_boundaries():

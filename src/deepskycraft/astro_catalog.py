@@ -27,6 +27,8 @@ from xml.parsers.expat import ExpatError
 
 import numpy as np
 
+from ._env import setting
+
 if TYPE_CHECKING:
     from astropy.io import fits
     from astropy.wcs import WCS
@@ -185,7 +187,7 @@ def find_astap_executable(explicit_path: str | Path | None = None) -> Path | Non
     candidates = (
         explicit_path,
         *(directory / name for directory in _local_astap_dirs() for name in ("astap_cli.exe", "astap.exe")),
-        os.environ.get("DEEPSPACE3D_ASTAP_EXE"),
+        setting("ASTAP_EXE"),
     )
     for candidate in candidates:
         if candidate and Path(candidate).expanduser().is_file():
@@ -609,7 +611,7 @@ def query_gaia_dr3_cone(
 
     from pyvo.dal import DALAccessError
 
-    override = os.environ.get("DEEPSPACE3D_GAIA_TAP_URL", "").strip().rstrip("/")
+    override = (setting("GAIA_TAP_URL") or "").strip().rstrip("/")
     endpoints = dict.fromkeys((override, *_GAIA_TAP_ENDPOINTS) if override else _GAIA_TAP_ENDPOINTS)
     for attempt, endpoint in enumerate(endpoints, 1):
         try:

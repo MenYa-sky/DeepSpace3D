@@ -10,7 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from deepspace3d import (
+from deepskycraft import (
     DepthThicknessMaps,
     LocalEdit,
     NebulaDepthConfig,
@@ -25,7 +25,7 @@ from deepspace3d import (
     estimate_nebula_depth_and_thickness,
     save_depth_diagnostics,
 )
-from deepspace3d.renderers import WgpuRenderer
+from deepskycraft.renderers import WgpuRenderer
 
 
 def test_depth_presets_foreground_dust_and_local_brush(tmp_path: Path) -> None:
