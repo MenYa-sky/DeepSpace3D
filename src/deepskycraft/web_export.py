@@ -233,6 +233,8 @@ def _check_destination(path, inputs, *, directory):
 def export_web_bundle(scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, out_dir: str | Path,
                       config: WebExportConfig | None = None, *, on_progress: Progress | None = None) -> dict[str, object]:
     """Write a self-contained directory, reporting only files belonging to this export."""
+    if cam_cfg.authored:
+        raise ValueError("自由运镜仅支持桌面预览和视频导出，请先切回模板路线")
     out = Path(out_dir).expanduser().resolve()
     _check_scene(scene, out)
     cfg = config or WebExportConfig()

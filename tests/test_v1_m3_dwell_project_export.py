@@ -1,7 +1,6 @@
 """Cinematic pacing, project persistence, crop framing and variant export."""
 
 from dataclasses import replace
-import json
 import math
 from pathlib import Path
 import sys
@@ -78,7 +77,7 @@ def test_push_in_dwells_at_depth_with_a_gentle_one_way_sweep() -> None:
 
 
 def test_project_round_trip_and_atomic_overwrite(tmp_path) -> None:
-    path = tmp_path / "星云工程.ds3d.json"
+    path = tmp_path / "星云工程.dscraft"
     scene = VolumeSceneConfig(
         tmp_path / "原图.png", starless_path=tmp_path / "无星.png", stars_path=tmp_path / "恒星.png",
         depth_range=0.91, cloud_thickness=0.33, depth_samples=24, use_gaia=False,
@@ -91,7 +90,7 @@ def test_project_round_trip_and_atomic_overwrite(tmp_path) -> None:
     )
     state = ProjectState(scene, camera)
     assert save_project(path, state) == path
-    assert json.loads(path.read_text(encoding="utf-8"))["version"] == 1
+    assert path.read_bytes().startswith(b"DeepSkyCraft\x00\x01")
     assert load_project(path) == state
     invalid = replace(state, camera_config=replace(camera, duration_sec=math.nan))
     with pytest.raises(ValueError):
@@ -190,7 +189,7 @@ def test_offscreen_workbench_reloads_layers_edits_and_framing(tmp_path, monkeypa
     source, starless, stars = (tmp_path / name for name in ("原图.png", "无星.png", "恒星.png"))
     for layer in (source, starless, stars):
         Image.fromarray(photo).save(layer)
-    project = tmp_path / "工作台.ds3d.json"
+    project = tmp_path / "工作台.dscraft"
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(project.with_suffix("").with_suffix("")), ""))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(project), ""))
     app = QApplication.instance() or QApplication([])

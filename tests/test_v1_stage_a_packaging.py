@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 
 import pytest
 
@@ -9,21 +10,28 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("module", ["deepskycraft.cli", "deepspace3d.cli"])
-def test_cli_product_name(module):
+def test_distribution_package():
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert config["project"]["name"] == "DeepSkyCraft"
+    assert config["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == ["src/deepskycraft"]
+    packages = {p.parent.name for p in (ROOT / "src").glob("*/__init__.py")}
+    assert packages == {"deepskycraft"}
+
+
+def test_cli_product_name():
     result = subprocess.run(
-        [sys.executable, "-m", module, "--help"], cwd=ROOT, check=True, capture_output=True,
+        [sys.executable, "-m", "deepskycraft.cli", "--help"], cwd=ROOT, check=True, capture_output=True,
         env=dict(os.environ, PYTHONPATH=str(ROOT / "src")),
     )
     assert b"DeepSkyCraft" in result.stdout and b"deepskycraft.cli" in result.stdout
 
 
-def test_existing_photo_site_imports(monkeypatch):
+def test_photo_site_imports(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "src"))
     from deepskycraft import SceneImageSet, HdCloudConfig, NebulaDepthConfig
-    from deepspace3d import contracts, hd_cloud, nebula_depth
-    from deepspace3d.astro_catalog import GaiaCatalogCache
-    from deepspace3d.star_separation import StarSeparationConfig
+    from deepskycraft import contracts, hd_cloud, nebula_depth
+    from deepskycraft.astro_catalog import GaiaCatalogCache
+    from deepskycraft.star_separation import StarSeparationConfig
     assert contracts.SceneImageSet is SceneImageSet
     assert hd_cloud.HdCloudConfig is HdCloudConfig
     assert nebula_depth.NebulaDepthConfig is NebulaDepthConfig
@@ -31,35 +39,17 @@ def test_existing_photo_site_imports(monkeypatch):
     assert StarSeparationConfig.__module__ == "deepskycraft.star_separation"
 
 
-def test_legacy_pipeline_imported_first():
-    # Use a new interpreter so pytest collection cannot pre-load the new package.
-    code = """
-from deepspace3d.pipeline import CameraExportConfig, VolumeSceneConfig
-from deepskycraft import pipeline
-assert CameraExportConfig is pipeline.CameraExportConfig
-assert VolumeSceneConfig is pipeline.VolumeSceneConfig
-"""
-    subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=True,
-                   env=dict(os.environ, PYTHONPATH=str(ROOT / "src")))
-
-
-def test_existing_settings_and_presets(tmp_path, monkeypatch):
+def test_settings_and_presets(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "src"))
     from deepskycraft.pipeline import _hd_working_edge
     from deepskycraft.user_presets import UserPresets
-    monkeypatch.delenv("DEEPSKYCRAFT_HD_WORKING_EDGE", raising=False)
-    monkeypatch.setenv("DEEPSPACE3D_HD_WORKING_EDGE", "1024")
-    assert _hd_working_edge() == 1024
     monkeypatch.setenv("DEEPSKYCRAFT_HD_WORKING_EDGE", "2048")
     assert _hd_working_edge() == 2048
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     current = tmp_path / ".deepskycraft" / "user_presets.json"
-    legacy = tmp_path / ".deepspace3d" / "user_presets.json"
     assert UserPresets().path == current
-    legacy.parent.mkdir()
-    legacy.write_text('{"camera":{"M42":{}},"reconstruction":{}}', encoding="utf-8")
-    assert UserPresets().names("camera") == ["M42"]
+    assert UserPresets().names("camera") == []
     current.parent.mkdir()
     current.write_text('{"camera":{"M45":{}},"reconstruction":{}}', encoding="utf-8")
     assert UserPresets().names("camera") == ["M45"]
@@ -95,9 +85,11 @@ def test_shortcut_target_and_working_directory(tmp_path):
         $link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:TEST_LINK)
         if ($link.TargetPath -ne $env:TEST_TARGET) { throw 'Unexpected shortcut target' }
         if ($link.WorkingDirectory -ne $env:TEST_ROOT) { throw 'Unexpected working directory' }
+        if ($link.IconLocation -ne ($env:TEST_ICON + ',0')) { throw 'Unexpected shortcut icon' }
         if ($link.Arguments) { throw 'Unexpected launcher arguments' }
         if ($link.Description -ne 'DeepSkyCraft') { throw 'Unexpected product name' }
     """
-    env = dict(os.environ, TEST_LINK=str(destination), TEST_ROOT=str(ROOT), TEST_TARGET=str(ROOT / "启动工作台.cmd"))
+    env = dict(os.environ, TEST_LINK=str(destination), TEST_ROOT=str(ROOT),
+               TEST_ICON=str(ROOT / "src/deepskycraft/ui/assets/DeepSkyCraft.ico"), TEST_TARGET=str(ROOT / "启动工作台.cmd"))
     subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", read_link],
                    cwd=tmp_path, env=env, check=True)

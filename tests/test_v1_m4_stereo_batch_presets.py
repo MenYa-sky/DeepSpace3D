@@ -13,6 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from deepskycraft.project_io import _read_payload
 from deepskycraft import (
     BUILTIN_PRESETS, PostProcessConfig, ProjectState, StereoExportConfig, apply_post_process,
     export_anaglyph, export_stereo_sbs, export_wiggle_gif, load_project, run_batch_projects, save_project,
@@ -76,13 +77,14 @@ def test_builtin_presets_and_grade() -> None:
 
 
 def test_project_grade_round_trip_and_v1_defaults(tmp_path: Path, photo) -> None:
-    path = tmp_path / "调色.ds3d.json"
+    path = tmp_path / "调色.dscraft"
     state = _project_state(photo[0], tmp_path / "输出")
     grade = PostProcessConfig(1.32, 0.95, 1.26, 0.38)
     state = replace(state, camera_config=replace(state.camera_config, post_process=grade))
     save_project(path, state)
     assert load_project(path) == state
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = _read_payload(path)
+    path = path.with_suffix(".ds3d.json")
     assert data["version"] == 1
     assert data["camera_config"].pop("post_process") == {
         "exposure": 1.32, "contrast": 0.95, "saturation": 1.26, "dof_strength": 0.38,
@@ -131,11 +133,11 @@ def test_stereo_gpu_outputs_and_preview_grade(tmp_path: Path, photo) -> None:
 
 def test_batch_skips_failed_project_and_keeps_each_export(tmp_path: Path, photo) -> None:
     state = _project_state(photo[0], tmp_path / "输出")
-    first = save_project(tmp_path / "first.ds3d.json", state)
-    invalid = tmp_path / "invalid.ds3d.json"
+    first = save_project(tmp_path / "first.dscraft", state)
+    invalid = tmp_path / "invalid.dscraft"
     invalid.write_text("{}", encoding="utf-8")
     graded = replace(state, camera_config=replace(state.camera_config, post_process=PostProcessConfig(exposure=1.5)))
-    last = save_project(tmp_path / "last.ds3d.json", graded)
+    last = save_project(tmp_path / "last.dscraft", graded)
     progress = []
     results = run_batch_projects([first, str(invalid), last], on_progress=lambda *update: progress.append(update))
     assert [result.status for result in results] == ["completed", "failed", "completed"]
@@ -152,8 +154,8 @@ def test_batch_skips_failed_project_and_keeps_each_export(tmp_path: Path, photo)
 
 def test_batch_cancels_active_render_and_marks_remaining_jobs(tmp_path: Path, photo) -> None:
     state = _project_state(photo[0], tmp_path / "cancelled-output")
-    first = save_project(tmp_path / "first.ds3d.json", state)
-    second = save_project(tmp_path / "second.ds3d.json", state)
+    first = save_project(tmp_path / "first.dscraft", state)
+    second = save_project(tmp_path / "second.dscraft", state)
     cancel = Event()
     events = []
 
@@ -168,7 +170,7 @@ def test_batch_cancels_active_render_and_marks_remaining_jobs(tmp_path: Path, ph
     assert not list(state.camera_config.out_dir.iterdir())
 
 
-def test_offscreen_workbench_presets_snapshots_stereo_and_batch(tmp_path: Path, photo, monkeypatch) -> None:
+def test_offscreen_workbench_presets_grade_stereo_and_batch(tmp_path: Path, photo, monkeypatch) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication, QFileDialog
@@ -176,7 +178,7 @@ def test_offscreen_workbench_presets_snapshots_stereo_and_batch(tmp_path: Path, 
     from deepskycraft.ui.workbench import DeepSkyCraftWorkbench
 
     source, rgb = photo
-    path = save_project(tmp_path / "batch.ds3d.json", _project_state(source, tmp_path / "batch-outputs"))
+    path = save_project(tmp_path / "batch.dscraft", _project_state(source, tmp_path / "batch-outputs"))
     monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *_: ([str(path)], ""))
     app = QApplication.instance() or QApplication([])
     window = DeepSkyCraftWorkbench()
@@ -195,7 +197,7 @@ def test_offscreen_workbench_presets_snapshots_stereo_and_batch(tmp_path: Path, 
     try:
         window.show()
         assert [window.control_tabs.tabText(i) for i in range(window.control_tabs.count())] == [
-            "素材与重建", "运镜与调色", "导出与批量",
+            "素材与重建", "运镜设计", "调色与细节", "检查与导出",
         ]
         window._source_loaded(source, rgb)
         window.use_gaia.setChecked(False)
@@ -205,34 +207,27 @@ def test_offscreen_workbench_presets_snapshots_stereo_and_batch(tmp_path: Path, 
         window.build_button.click()
         wait_for_job()
         window._pick_focus(-0.2, 0.1)
-        window.control_tabs.setCurrentIndex(1)
-        window.save_snapshot_a_button.click()
-        window.preset_combo.setCurrentIndex(window.preset_combo.findData("dual_cinema"))
-        window.apply_preset_button.click()
+        window.next_step.click()
+        assert window.control_tabs.currentIndex() == 1
+        window.next_step.click()
+        assert window.control_tabs.currentIndex() == 2 and window.preview.comparison is not None
+        scene, shot = window._scene_config(), window._camera_config()
         window.exposure.setValue(132)
         window.contrast.setValue(109)
         window.saturation.setValue(118)
         window.dof_strength.setValue(48)
-        window._pick_focus(0.3, -0.15)
-        grade = window._camera_config().post_process
-        window.save_snapshot_b_button.click()
-        wait_for_job()
-        window.toggle_snapshot_button.click()
-        assert window._job is None and window.depth_range.value() == 95
-        defaults = PostProcessConfig(closeup_sharpen=0.35, micro_filament=0.28)
-        assert window._camera_config().post_process == defaults
-        window.toggle_snapshot_button.click()
-        assert window._job is None
-        assert window.depth_range.value() == 88
-        assert window._camera_config().post_process == grade == replace(
-            defaults, exposure=1.32, contrast=1.09, saturation=1.18, dof_strength=0.48,
-        )
-        assert window._camera_config().focus_points == ((0.3, -0.15),)
-        window.toggle_snapshot_button.click()
-        window.toggle_snapshot_button.click()
-        assert window._job is None
+        grade = replace(shot.post_process, exposure=1.32, contrast=1.09, saturation=1.18, dof_strength=0.48)
+        window.grade_views.group.button(0).click()
+        assert window.preview.comparison is None
+        window.compare_button.click()
+        assert window.preview.comparison is not None
+        assert window._scene_config() == scene
+        assert window._camera_config() == replace(shot, post_process=grade)
+        window.next_step.click()
+        assert window.control_tabs.currentIndex() == 3 and window.preview.comparison is None
 
-        window.control_tabs.setCurrentIndex(2)
+        window.control_tabs.setCurrentIndex(3)
+        window.export_modes.group.button(2).click()
         window.add_batch_button.click()
         assert window.batch_list.count() == 1 and "等待" in window.batch_list.item(0).text()
         window.start_batch_button.click()
@@ -241,7 +236,7 @@ def test_offscreen_workbench_presets_snapshots_stereo_and_batch(tmp_path: Path, 
         window.control_tabs.setCurrentIndex(0)
         window.clear_source_button.click()
         assert window.sample_path is None and window.preview.image_rect().isNull()
-        assert not window.toggle_snapshot_button.isEnabled() and not window.export_button.isEnabled()
+        assert not window.compare_button.isEnabled() and not window.export_button.isEnabled()
         assert window.close()
     finally:
         if window._job is not None:

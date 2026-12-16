@@ -120,7 +120,7 @@ def test_workbench_target_default_and_engine_specific_orbit(tmp_path, monkeypatc
         assert (window.depth_range.value(), window.cloud_thickness.value()) == (95, 20)
 
         window._select_camera_mode("turntable")
-        assert window.camera_mode.currentText() == "椭圆横掠 (elliptical)"
+        assert window.camera_mode.currentText() == "椭圆横掠"
         assert (window.orbit.minimum(), window.orbit.maximum(), window._camera_config().orbit_deg) == (0, 30, 18)
         window.orbit.setValue(17)
         window.engine.setCurrentIndex(window.engine.findData("volume_r5"))

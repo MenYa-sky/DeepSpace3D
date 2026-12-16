@@ -50,6 +50,7 @@ def pose_stays_within_frustum(
 
 def _poses_within_frustum(
     poses: list[CameraPose], aspect: float, bounds_min, bounds_max, margin: float, ray_aligned_home_z: float | None,
+    *, clip_front: bool = False,
 ) -> bool:
     # Keep the geometry in float64 when a candidate is close to the margin.
     eyes = np.asarray([pose.eye for pose in poses], dtype=np.float64)
@@ -65,20 +66,22 @@ def _poses_within_frustum(
     lens = np.array([default_camera_z(pose.fov_y_deg) for pose in poses])
     offsets = _CORNER_SIGNS * (aspect, 1.0) / lens[:, None, None]
     rays = forward[:, None] + offsets[:, :, :1] * right[:, None] + offsets[:, :, 1:] * up[:, None]
-    z_planes = np.array((bounds_min[2], bounds_max[2]))
-    if np.any(rays[:, :, 2] >= 0.0) or np.any(z_planes[1] >= eyes[:, 2]):
+    z_planes = np.broadcast_to((bounds_min[2], bounds_max[2]), (len(poses), 2)).copy().astype(np.float64)
+    if clip_front:
+        z_planes[:, 1] = np.minimum(z_planes[:, 1], np.nextafter(eyes[:, 2], -np.inf))
+    if np.any(rays[:, :, 2] >= 0.0) or np.any(z_planes[:, 1] >= eyes[:, 2]):
         return False
     # Axes are frame, depth plane, viewport corner, XY.
-    distances = (z_planes[:, None] - eyes[:, None, 2:3]) / rays[:, None, :, 2]
+    distances = (z_planes[:, :, None] - eyes[:, None, 2:3]) / rays[:, None, :, 2]
     hits = eyes[:, None, None, :2] + distances[..., None] * rays[:, None, :, :2]
     lower = np.asarray(bounds_min[:2]) + margin
     upper = np.asarray(bounds_max[:2]) - margin
     if ray_aligned_home_z is not None:
         # Photo layers taper toward the home eye. The stored box gives the
         # widest extent, at the rear plane, so also check the narrower front.
-        taper = (ray_aligned_home_z - z_planes) / (ray_aligned_home_z - z_planes[0])
-        lower = (lower - margin) * taper[:, None, None] + margin
-        upper = (upper + margin) * taper[:, None, None] - margin
+        taper = (ray_aligned_home_z - z_planes) / (ray_aligned_home_z - bounds_min[2])
+        lower = (lower - margin) * taper[:, :, None, None] + margin
+        upper = (upper + margin) * taper[:, :, None, None] - margin
     # A ray's X/Y is affine in Z. At either plane the four extremes
     # bound the entire viewport, and convexity covers all intermediate slices.
     return bool(np.all((hits > lower) & (hits < upper)))

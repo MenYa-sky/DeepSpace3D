@@ -151,6 +151,34 @@ def drift_stars(
     # Reflection scenes may already have anchored the whole cluster to
     # the gas. Restore catalogue distances from before that adjustment.
     z = np.where(stars.source_codes == 0, z, old if measured is None else measured.positions[:, 2])
+    return _move_on_rays(stars, sprites, z, home)
+
+
+def reflection_members(stars, sprites, cloud, reference):
+    """Place likely illuminators immediately behind the fitted scattering face."""
+    home = default_camera_z(cloud.fov_y_deg)
+    old = stars.positions[:, 2]
+    factor = np.maximum(.01, 1 - old / home)
+    uv = stars.positions[:, :2] / factor[:, None]
+    h, w = reference.shape[:2]
+    x = np.clip((uv[:, 0] / cloud.aspect + 1) * .5 * w, 0, w-1).astype(int)
+    y = np.clip((1 - uv[:, 1]) * .5 * h, 0, h-1).astype(int)
+    samples = reference[y, x].astype(np.float32)
+    rgb = -np.expm1(-samples[:, :3])
+    sigma = stars.radii * len(cloud.main_depth) / (8 * factor)
+    blue = _smoothstep((rgb[:, 2] - rgb[:, 0] - .025) / .12)
+    strength = _smoothstep((stars.intensities * sigma**2 - 1.) / 5.)
+    member = blue * strength * _smoothstep((rgb.mean(axis=1) - .20) / .22)
+    member[stars.source_codes != 0] = 0.
+    # Use the final wall rather than the earlier drift estimate. A gap
+    # larger than the thin scattering layer detaches the photographic glow.
+    gap = .012 * min(1., cloud.config.depth_range / .85)
+    z = old + member * (samples[:, 3] - gap - old)
+    return _move_on_rays(stars, sprites, z, home)
+
+
+def _move_on_rays(stars, sprites, z, home):
+    old = stars.positions[:, 2]
     scale = (home - z) / np.maximum(1e-6, home - old)
     points = np.column_stack((stars.positions[:, :2] * scale[:, None], z))
     moved = replace(stars, positions=points, radii=stars.radii * scale)
@@ -207,7 +235,7 @@ def _join_stellar_wings(
 
 def _recover_reflection_glow(
     rgb: np.ndarray, stellar: np.ndarray, sky: np.ndarray, atlas: np.ndarray,
-    tiles: np.ndarray, centers: np.ndarray, cancel_event: Event | None,
+    tiles: np.ndarray, centers: np.ndarray, sigma: np.ndarray, cancel_event: Event | None,
 ) -> np.ndarray:
     """Return broad reflection light shared among overlapping PSFs to the gas."""
     h, w = sky.shape
@@ -242,6 +270,14 @@ def _recover_reflection_glow(
         patch = atlas[v:v+bottom-y, u:u+right-x]
         share = np.minimum(1., diffuse[area] / np.maximum(1, stellar[area]))
         transfer = patch * (share * weight[area][..., None])
+        # A large stellar PSF survives the opening above. Keep its core and
+        # radial wings on the star so a lateral move cannot reveal a second
+        # bright spot on the dust. Only transfer the diffuse remainder.
+        if sigma[k] > 2.:
+            yy, xx = np.ogrid[y:bottom, x:right]
+            radius = np.hypot(xx-cx, yy-cy) / sigma[k]
+            retained = _smoothstep((sigma[k] - 2.) / 2.) * _smoothstep((7. - radius) / 4.)
+            transfer *= 1. - .40 * retained[..., None]
         restored[area] += transfer
         patch -= transfer
     return np.minimum(restored, 1.)
@@ -269,7 +305,7 @@ def recover_cloud_detail(
                     np.tile(xy[ids] - centers, (1, 2))).astype(np.int32)
     _join_stellar_wings(atlas, tiles, xy[ids], sigma, gray, sky, stars.source_codes[ids] == 0, cancel_event)
     if reflection:
-        restored = _recover_reflection_glow(rgb, stellar, sky, atlas, tiles, centers, cancel_event)
+        restored = _recover_reflection_glow(rgb, stellar, sky, atlas, tiles, centers, sigma, cancel_event)
         return restored, replace(sprites, atlas_rgb=atlas)
     # A true star drops away in most directions. An elongated cloud knot
     # continues along at least one side, even if its color is almost white.

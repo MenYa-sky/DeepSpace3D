@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
-from concurrent.futures import CancelledError, Future
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
@@ -20,6 +20,7 @@ import numpy as np
 from PIL import Image
 
 from ._env import setting
+from .camera_track import MAX_KEYS, ViewKey, compile_track, duration as track_duration, preview_indices
 from .astro_catalog import (
     GAIA_DR3_DEPTH_SOURCE, HIPPARCOS_DEPTH_SOURCE, GaiaCatalogCache, GaiaCone, HipparcosCatalogCache,
     _scale_wcs, check_cancelled, query_gaia_dr3_cone, query_hipparcos_cone, query_widefield_catalog_stars, resolve_target_hint, solve_image_wcs,
@@ -45,7 +46,7 @@ from .camera_paths import (
     validate_focus_bows,
 )
 from .contracts import CameraPath, CameraPose, SceneImageSet, StarField, default_camera_z, look_at, perspective
-from .cloud_drift import build_drift_field, drift_composition, drift_stars, recover_cloud_detail
+from .cloud_drift import build_drift_field, drift_composition, drift_stars, recover_cloud_detail, reflection_members
 from .local_volume import reconstruct_volume
 from .cloud_detail import PhotoSource, build_detail
 from .cloud_lighting import illuminate_volume
@@ -137,6 +138,13 @@ class CameraExportConfig:
     post_process: PostProcessConfig = field(default_factory=PostProcessConfig)
     focus_points: tuple[tuple[float, float], ...] = ()
     focus_arc_bows: tuple[float, ...] = ()
+    view_keys: tuple[ViewKey, ...] = ()
+    use_track: bool = True
+    template_duration_sec: float | None = None
+
+    @property
+    def authored(self) -> bool:
+        return self.use_track and len(self.view_keys) >= 2
 
     def __post_init__(self) -> None:
         if self.camera_mode == "starship_voyage":
@@ -144,6 +152,18 @@ class CameraExportConfig:
                 raise ValueError("Starship sweep must be in [15, 60] degrees")
         elif self.orbit_deg is None:
             object.__setattr__(self, "orbit_deg", 27.0 if self.camera_mode in REVEAL_CAMERAS else 14.0)
+        if (not isinstance(self.view_keys, tuple) or len(self.view_keys) > MAX_KEYS
+                or type(self.use_track) is not bool or not all(isinstance(k, ViewKey) for k in self.view_keys)):
+            raise ValueError("无效的自由运镜机位")
+        if self.template_duration_sec is not None and (
+                not math.isfinite(self.template_duration_sec) or self.template_duration_sec <= 0):
+            raise ValueError("无效的模板时长")
+        if self.authored:
+            object.__setattr__(self, "template_duration_sec", self.template_duration_sec or self.duration_sec)
+            object.__setattr__(self, "duration_sec", track_duration(self.view_keys))
+        elif self.template_duration_sec is not None:
+            object.__setattr__(self, "duration_sec", self.template_duration_sec)
+            object.__setattr__(self, "template_duration_sec", None)
         validate_focus_bows(self.focus_arc_bows)
         if len(self.focus_points) > 6 or any(
             len(p) != 2 or not all(map(math.isfinite, p)) for p in self.focus_points
@@ -195,6 +215,7 @@ class PreparedVolumeScene:
     _lit_cached: PreparedVolumeScene | None = field(default=None, init=False, repr=False, compare=False)
     _immersion_cached: PreparedVolumeScene | None = field(default=None, init=False, repr=False, compare=False)
     _detail_source: PhotoSource | None = field(default=None, repr=False, compare=False)
+    _track_plan: tuple | None = field(default=None, init=False, repr=False, compare=False)
     _reveal_plan: tuple[tuple, RevealPlan] | None = field(default=None, init=False, repr=False, compare=False)
     _starship_preview_cached: tuple[int, PreparedVolumeScene] | None = field(
         default=None, init=False, repr=False, compare=False,
@@ -547,6 +568,8 @@ def _reconstruct_hd_cloud(
     star_config, solver = _volume_star_config(detection, config, use_gaia, prefer_starnet, astrometry_hint,
                                                on_progress, cancel_event)
     _build_stage(2, "separate", on_progress, cancel_event)
+    if depth_preset == "galaxy":
+        star_config = replace(star_config, preserve_galaxy_core=True)
     layers = separate_stars_and_nebula(detection, star_config)
     check_cancelled(cancel_event)
     if detection is not image_set:
@@ -847,6 +870,19 @@ def _build_camera_path(
         raise ValueError("focus_xy must contain two finite coordinates")
     if not 0.0 <= cam_cfg.dolly_fraction <= 1.0:
         raise ValueError("dolly_fraction must be in [0, 1]")
+    if cam_cfg.authored:
+        key = cam_cfg.view_keys, cam_cfg.fps, aspect, cam_cfg.camera_mode
+        cached = scene._track_plan
+        if cached is not None and cached[0] == key:
+            return cached[1], focus
+        # The lit and unlit volumes have identical frustum bounds. Avoid
+        # waiting for scattering and fine textures just to edit the path.
+        bounds_mode = "cloud_volume" if cam_cfg.camera_mode in REVEAL_CAMERAS else cam_cfg.camera_mode
+        fitted = _scene_for_camera(scene, bounds_mode, cancel_event=cancel_event)
+        path = compile_track(cam_cfg.view_keys, cam_cfg.fps, fitted.volume, aspect)
+        check_cancelled(cancel_event)
+        object.__setattr__(scene, "_track_plan", (key, path))
+        return path, focus
     points = cam_cfg.focus_points
     if cam_cfg.camera_mode == "multi_focus":
         points = resolve_focus_points(points, scene.auto_focus_xy, scene.auto_focus_b_xy, scene.aspect)
@@ -982,27 +1018,34 @@ def _scene_for_camera(
             if getattr(fitted, cache) is None:
                 start = time.perf_counter()
                 base = fitted.volume.local_volume
-                structure = base
-                if immersive:
-                    structure = reconstruct_volume(
-                        fitted.volume, fitted.resolved_target_type, multiscale=True, cancel_event=cancel_event,
+                def light(structure):
+                    stars, sprites = fitted.stars, fitted.sprites
+                    if fitted.resolved_target_type == "reflection":
+                        stars, sprites = reflection_members(stars, sprites, fitted.volume, structure.reference)
+                    illuminated = illuminate_volume(
+                        structure, stars, fitted.aspect, default_camera_z(fitted.volume.fov_y_deg),
+                        fitted.resolved_target_type, cancel_event=cancel_event,
                     )
-                field = illuminate_volume(
-                    structure, fitted.stars, fitted.aspect, default_camera_z(fitted.volume.fov_y_deg),
-                    fitted.resolved_target_type, cancel_event=cancel_event,
-                )
+                    return illuminated, stars, sprites
+
                 if immersive:
-                    # Both lit cameras use the same planning grid. Drop the
-                    # temporary unlit material before fitting the native band.
-                    field = replace(field, illumination=replace(field.illumination, unlit=base))
-                    del structure
-                    detail = build_detail(
-                        fitted.volume.drift, fitted.resolved_target_type, fitted.volume.config.seed,
-                        source=fitted._detail_source, stars_image=fitted.stars_image, cancel_event=cancel_event,
-                    )
-                    field = replace(field, detail=detail)
+                    # Photographic bands read only the drift field and original.
+                    # Fit them concurrently with the independent 3D transport.
+                    with ThreadPoolExecutor(1, thread_name_prefix="cloud-detail") as worker:
+                        detail = worker.submit(
+                            build_detail, fitted.volume.drift, fitted.resolved_target_type, fitted.volume.config.seed,
+                            source=fitted._detail_source, stars_image=fitted.stars_image, cancel_event=cancel_event,
+                        )
+                        field, stars, sprites = light(reconstruct_volume(
+                            fitted.volume, fitted.resolved_target_type, multiscale=True, home_photo=base.home_photo,
+                            cancel_event=cancel_event,
+                        ))
+                        field = replace(field, illumination=replace(field.illumination, unlit=base),
+                                        detail=detail.result())
+                else:
+                    field, stars, sprites = light(base)
                 check_cancelled(cancel_event)
-                lit = replace(fitted, volume=replace(fitted.volume, local_volume=field),
+                lit = replace(fitted, volume=replace(fitted.volume, local_volume=field), stars=stars, sprites=sprites,
                               build_volume_sec=fitted.build_volume_sec + time.perf_counter() - start)
                 object.__setattr__(fitted, cache, lit)
             return getattr(fitted, cache)
@@ -1102,9 +1145,39 @@ def _exposure_config(config, path: CameraPath, index: int, immersive: bool):
     return config
 
 
+@dataclass
+class PreviewSources:
+    """Optional ungraded A frames and focus coordinates paired with editable B frames."""
+
+    before: list[np.ndarray] = field(default_factory=list)
+    focus_uv: list[tuple[float, float]] = field(default_factory=list)
+    # A detail-only edit during playback does not change the neutral reference.
+    reference: list[np.ndarray] | None = None
+
+
+def _preview_sample(renderer, config, pose, focus, camera, sources, cancel_event):
+    """Sample one pose. Interactive grading reuses the GPU upload and defers RGB work."""
+    frame = renderer.render_frame(pose, config)
+    check_cancelled(cancel_event)
+    moving = camera.camera_mode in ("dual_focus", "multi_focus")
+    if sources is None:
+        return _grade_frame(frame, camera.post_process, focus, pose, moving)
+    before = frame
+    if sources.reference is not None:
+        before = sources.reference[len(sources.before)]
+    elif isinstance(config, HdCloudRenderConfig) and (config.closeup_sharpen or config.micro_filament):
+        neutral = replace(config, closeup_sharpen=0., micro_filament=0.)
+        before = renderer.render_frame(pose, neutral)
+        check_cancelled(cancel_event)
+    sources.before.append(before)
+    xy = pose.target[:2] if moving else focus
+    sources.focus_uv.append(_project_focus_uv(xy, frame.shape[1] / frame.shape[0], pose))
+    return frame
+
+
 def _render_preview_with_pose(
     scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, progress_t: float, preview_width: int = 960,
-    *, cancel_event: threading.Event | None = None,
+    *, cancel_event: threading.Event | None = None, sources: PreviewSources | None = None, session=None,
 ) -> tuple[np.ndarray, CameraPose]:
     if not 0.0 <= progress_t <= 1.0 or preview_width < 1:
         raise ValueError("progress_t must be in [0, 1] and preview_width must be positive")
@@ -1117,12 +1190,31 @@ def _render_preview_with_pose(
     pose = path.poses[index]
     scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event)
     stars = _camera_stars(scene, cam_cfg.camera_mode)
-    with preview_renderer(scene, stars, width, height, lightweight=False,
-                          post_process=cam_cfg.post_process, camera_mode=cam_cfg.camera_mode,
-                          cancel_event=cancel_event) as (renderer, config):
-        frame = renderer.render_frame(pose, _exposure_config(config, path, index, cam_cfg.camera_mode == "cloud_immersion"))
-        check_cancelled(cancel_event)
-    return _grade_frame(frame, cam_cfg.post_process, focus, pose, cam_cfg.camera_mode in ("dual_focus", "multi_focus")), pose
+    def upload():
+        return preview_renderer(scene, stars, width, height, lightweight=False,
+                                post_process=cam_cfg.post_process, camera_mode=cam_cfg.camera_mode,
+                                cancel_event=cancel_event)
+
+    def draw(renderer, config):
+        if isinstance(config, HdCloudRenderConfig):
+            config = replace(config, closeup_sharpen=cam_cfg.post_process.closeup_sharpen,
+                             micro_filament=cam_cfg.post_process.micro_filament)
+        exposure = _exposure_config(config, path, index, cam_cfg.camera_mode == "cloud_immersion")
+        pair = PreviewSources() if sources is not None else None
+        rgb = _preview_sample(renderer, exposure, pose, focus, cam_cfg, pair, cancel_event)
+        return rgb, pair.before[0] if pair else None, pair.focus_uv[0] if pair else None
+
+    if session is None:
+        with upload() as handle:
+            frame, before, uv = draw(*handle)
+    else:
+        key = cam_cfg, index, sources is not None
+        frame, before, uv = session.sample(scene, (width, height, cam_cfg.camera_mode), key, upload, draw, cancel_event)
+    check_cancelled(cancel_event)
+    if sources is not None:
+        sources.before.append(before)
+        sources.focus_uv.append(uv)
+    return frame, pose
 
 
 def _grade_frame(
@@ -1145,9 +1237,12 @@ def render_single_preview_frame(
 def render_preview_sequence(
     scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, *, preview_width: int = _DEFAULT_PREVIEW_EDGE, max_frames: int = 360,
     on_progress: Progress | None = None, cancel_event: threading.Event | None = None,
+    sources: PreviewSources | None = None,
+    on_sample: Callable | None = None, start_fraction: float = 0.,
 ) -> tuple[list[np.ndarray], float]:
     """Render RGB8 samples of the export path and return their real-time playback rate.
 
+    With sources, frames include renderer detail only, for live RGB grading.
     A cancelled render returns an empty sequence and zero FPS. When a cancel
     event is supplied, native work and progress callbacks run on a worker.
     """
@@ -1156,7 +1251,7 @@ def render_preview_sequence(
     try:
         check_cancelled(cancel_event)
         if cancel_event is None:
-            return _render_preview_sequence(scene, cam_cfg, preview_width, max_frames, on_progress, cancel_event)
+            return _render_preview_sequence(scene, cam_cfg, preview_width, max_frames, on_progress, cancel_event, sources, on_sample, start_fraction)
 
         # A GPU upload/readback or native image operation can be in flight
         # when stopped. Let the same thread finish it and release its resources.
@@ -1166,7 +1261,7 @@ def render_preview_sequence(
         def render() -> None:
             try:
                 result.set_result(_render_preview_sequence(
-                    scene, cam_cfg, preview_width, max_frames, on_progress, cancel_event,
+                    scene, cam_cfg, preview_width, max_frames, on_progress, cancel_event, sources, on_sample, start_fraction,
                 ))
             except BaseException as exc:
                 result.set_exception(exc)
@@ -1184,7 +1279,8 @@ def render_preview_sequence(
 
 def _render_preview_sequence(
     scene: PreparedVolumeScene, cam_cfg: CameraExportConfig, preview_width: int, max_frames: int,
-    on_progress: Progress | None, cancel_event: threading.Event | None,
+    on_progress: Progress | None, cancel_event: threading.Event | None, sources: PreviewSources | None = None,
+    on_sample: Callable | None = None, start_fraction: float = 0.,
 ) -> tuple[list[np.ndarray], float]:
     check_cancelled(cancel_event)
     if on_progress and cam_cfg.camera_mode in REVEAL_CAMERAS:
@@ -1192,29 +1288,46 @@ def _render_preview_sequence(
     path, focus = build_camera_path_for_scene(scene, cam_cfg, cancel_event=cancel_event)
     video_w, video_h = resolve_output_dimensions(scene.aspect, cam_cfg.aspect_preset, cam_cfg.output_width)
     width, height = _preview_dimensions(video_w, video_h, preview_width)
-    count = min(max_frames, max(20, round(cam_cfg.duration_sec * 12)))
-    indices = np.rint(np.linspace(0, path.num_frames - 1, count)).astype(np.intp)
+    # Bound both RGB buffers on large monitors. Never sample more slots
+    # than the encoded path has distinct frames.
+    per_frame = width * height * 3 * (2 if sources is not None else 1)
+    budget = max(2, 384 * 1024**2 // per_frame)
+    count = min(max_frames, path.num_frames, budget, max(20, round(cam_cfg.duration_sec * 24)))
+    indices = preview_indices(cam_cfg, count)
+    count = len(indices)
+    first = (int(np.argmin(np.abs(indices - start_fraction * (path.num_frames - 1))))
+             if 0 < start_fraction < 1 else 0)
     check_cancelled(cancel_event)
     if on_progress:
         on_progress(0, count, "lighting" if cam_cfg.camera_mode in REVEAL_CAMERAS else "upload")
-    scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event, preview_edge=preview_width)
+    scene = _scene_for_camera(scene, cam_cfg.camera_mode, cancel_event=cancel_event, preview_edge=None if cam_cfg.authored else preview_width)
     check_cancelled(cancel_event)
     if on_progress and cam_cfg.camera_mode in REVEAL_CAMERAS:
         on_progress(0, count, "upload")
     stars = _camera_stars(scene, cam_cfg.camera_mode)
     check_cancelled(cancel_event)
-    frames = []
-    moving_focus = cam_cfg.camera_mode in ("dual_focus", "multi_focus")
     with preview_renderer(scene, stars, width, height, post_process=cam_cfg.post_process,
                           camera_mode=cam_cfg.camera_mode, cancel_event=cancel_event) as (renderer, config):
-        for done, index in enumerate(indices, start=1):
+        frames = [None] * count
+        if sources is not None:
+            sources.before[:] = [None] * count
+            sources.focus_uv[:] = [None] * count
+        for done in range(1, count+1):
             check_cancelled(cancel_event)
+            slot = (first + done - 1) % count
+            index = indices[slot]
             pose = path.poses[index]
             exposure = _exposure_config(config, path, index, cam_cfg.camera_mode == "cloud_immersion")
-            frame = renderer.render_frame(pose, exposure)
+            pair = PreviewSources() if sources is not None else None
+            if pair is not None and sources.reference is not None:
+                pair.reference = [sources.reference[slot]]
+            frames[slot] = _preview_sample(renderer, exposure, pose, focus, cam_cfg, pair, cancel_event)
+            if sources is not None:
+                sources.before[slot] = pair.before[0]
+                sources.focus_uv[slot] = pair.focus_uv[0]
             check_cancelled(cancel_event)
-            frames.append(_grade_frame(frame, cam_cfg.post_process, focus, pose, moving_focus))
-            check_cancelled(cancel_event)
+            if on_sample:
+                on_sample(slot, count, frames[slot])
             if on_progress:
                 on_progress(done, count, "render")
     check_cancelled(cancel_event)
@@ -1445,7 +1558,8 @@ def export_scene_video(
                            native_detail_size=list(detail.native.shape[1::-1]) if detail.native.size > 1 else None,
                            detail_supports=["cloud", "strand", "near"])
         if cam_cfg.camera_mode in REVEAL_CAMERAS:
-            metrics["planned_orbit_deg"] = float(np.clip(cam_cfg.orbit_deg, -40., 40.))
+            if not cam_cfg.authored:
+                metrics["planned_orbit_deg"] = float(np.clip(cam_cfg.orbit_deg, -40., 40.))
         light = scene.volume.local_volume.illumination
         if light is not None:
             metrics.update(
@@ -1458,6 +1572,8 @@ def export_scene_video(
                 metrics.update(reveal_direction=plan.direction, foreground_xy=plan.foreground_xy,
                                candidate_count=plan.candidate_count,
                                clearance_scale=plan.clearance_scale, predicted_visibility_gain=plan.visibility_gain)
+    if cam_cfg.authored:
+        metrics["camera_track_keys"] = len(cam_cfg.view_keys)
     if cam_cfg.camera_mode == "starship_voyage":
         metrics.update(widefield_catalog_count=scene.widefield_catalog_count, photo_star_count=scene.photo_star_count)
     if multiplane:

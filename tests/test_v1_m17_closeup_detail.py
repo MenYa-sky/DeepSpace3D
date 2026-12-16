@@ -14,7 +14,7 @@ from deepskycraft import pipeline
 from deepskycraft.contracts import CameraPose, StarField, default_camera_z
 from deepskycraft.hd_cloud import HdCloudConfig, build_hd_nebula_cloud
 from deepskycraft.presets import BUILTIN_PRESETS, TARGET_PROFILES, PostProcessConfig
-from deepskycraft.project_io import ProjectState, load_project, save_project
+from deepskycraft.project_io import ProjectState, _read_payload, load_project, save_project
 from deepskycraft.renderers.wgpu_hd_cloud_renderer import HdCloudRenderConfig, WgpuHdCloudRenderer
 from deepskycraft.web_export import export_web_bundle
 
@@ -31,9 +31,10 @@ def test_settings_and_legacy_projects(tmp_path):
     grade = PostProcessConfig(closeup_sharpen=.51, micro_filament=.73)
     state = ProjectState(pipeline.VolumeSceneConfig(tmp_path / "photo.png"),
                          pipeline.CameraExportConfig(post_process=grade))
-    project = save_project(tmp_path / "detail.ds3d.json", state)
+    project = save_project(tmp_path / "detail.dscraft", state)
     assert load_project(project) == state
-    data = json.loads(project.read_text("utf-8"))
+    data = _read_payload(project)
+    project = project.with_suffix(".ds3d.json")
     saved = data["camera_config"]["post_process"]
     assert saved.pop("closeup_sharpen") == .51 and saved.pop("micro_filament") == .73
     project.write_text(json.dumps(data), "utf-8")
@@ -123,7 +124,7 @@ def test_controls_project_reload_and_web_bundle(tmp_path, monkeypatch):
         assert window._preview_config().post_process == replace(cfg.post_process, temperature=0)
         assert window._live_camera_config().post_process == cfg.post_process
         state = ProjectState(window._scene_config(), cfg)
-        project = save_project(tmp_path / "cloud.ds3d.json", state)
+        project = save_project(tmp_path / "cloud.dscraft", state)
         window.reset_grade_button.click()
         assert window._camera_config().post_process == recommended
         window._project_loaded(project, (load_project(project), photo))

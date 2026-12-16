@@ -39,6 +39,8 @@ class LocalVolume:
     illumination: Illumination | None = None
     supports: np.ndarray | None = None
     detail: CloudDetail | None = None
+    # Reduced projection reused only when refining the same planning grid.
+    home_photo: np.ndarray | None = None
 
 
 def _photo(field: DriftField, size: tuple[int, int], cancel_event: Event | None) -> np.ndarray:
@@ -157,10 +159,13 @@ def _fit_coefficients(
     remaining light to the exposed folds. Preserve actual empty cells.
     """
     norm = np.zeros(step.shape, np.float32)
+    rear_mass = np.zeros_like(norm)
     for plane in mass:
         norm += plane[..., 2]
+        rear_mass += plane[..., 0]
     extinction = optical_depth / np.maximum(norm * step, 1e-8)
-    weights = np.zeros((*step.shape, 2), np.float32)
+    back_weight = np.zeros_like(norm)
+    rim_weight = np.zeros_like(norm)
     through = np.ones_like(step)
     for plane in mass[::-1]:
         check_cancelled(cancel_event)
@@ -169,19 +174,25 @@ def _fit_coefficients(
         # (1-exp(-tau))/tau, including a transparent cell.
         factor = np.ones_like(tau)
         np.divide(-np.expm1(-tau), tau, out=factor, where=tau > 0)
-        weights += plane[..., :2] * (through * factor * step)[..., None]
+        contribution = through * factor * step
+        back_weight += plane[..., 0] * contribution
+        rim_weight += plane[..., 1] * contribution
         through *= np.exp(-tau)
     # Bound every channel to keep the visible component nonnegative.
     # Permit less than a tenth of one 8-bit code value behind a black
     # (quantised) pixel. A strict zero would erase the entire rear column.
     floor = 0.00032
-    base = np.minimum(rear * through[..., None], np.maximum(0.88 * light, floor))
-    rear_gain = base / np.maximum(weights[..., :1], 1e-8)
-    rim_gain = np.maximum(light - base, 0.) / np.maximum(weights[..., 1:], 1e-8)
+    # A dust sheet attenuates only emitters behind it. Average visibility
+    # over the actual rear distribution, including mixed gas and dust.
+    visibility = np.minimum(1., back_weight / np.maximum(rear_mass * step, 1e-8))
+    base = np.minimum(rear * visibility[..., None], np.maximum(0.88 * light, floor))
+    rear_gain = base / np.maximum(back_weight[..., None], 1e-8)
+    rim_gain = np.maximum(light - base, 0.) / np.maximum(rim_weight[..., None], 1e-8)
     voxels = np.empty((*mass.shape[:3], 4), np.float16)
     for out, plane in zip(voxels, mass):
         check_cancelled(cancel_event)
-        out[..., :3] = plane[..., :1] * rear_gain + plane[..., 1:2] * rim_gain
+        for c in range(3):
+            out[..., c] = plane[..., 0] * rear_gain[..., c] + plane[..., 1] * rim_gain[..., c]
         out[..., 3] = plane[..., 2]
     return voxels
 
@@ -189,7 +200,7 @@ def _fit_coefficients(
 def reconstruct_volume(
     cloud: HdNebulaCloud, target: str, *, cancel_event: Event | None = None,
     long_edge: int = 448, slices: int = 96, complete_hidden: bool = True,
-    multiscale: bool = False,
+    multiscale: bool = False, home_photo: np.ndarray | None = None,
 ) -> LocalVolume:
     """Infer a continuous field. The control fit omits only hidden continuations."""
     check_cancelled(cancel_event)
@@ -212,7 +223,9 @@ def reconstruct_volume(
         return cv2.resize(a, (w, h), interpolation=cv2.INTER_AREA)
 
     profile = PROFILES[target]
-    light = _photo(cloud.drift, (w, h), cancel_event)
+    if home_photo is None or home_photo.shape != (h, w, 3):
+        home_photo = _photo(cloud.drift, (w, h), cancel_event)
+    light = home_photo
     check_cancelled(cancel_event)
     rear, mask, lane, crest, gas = _hidden_light(light, reduce_map(cloud.dust_mask), scale)
     intensity = cv2.cvtColor(light, cv2.COLOR_RGB2GRAY)
@@ -323,4 +336,5 @@ def reconstruct_volume(
         # Refit the visible component so both controls match the photograph.
         amount *= 1.0 - _smoothstep(mask / 0.63)
     voxels = _fit_coefficients(mass, step, light, rear * amount[..., None], depth, cancel_event)
-    return LocalVolume(voxels, reference, mask, supports=form.supports if form is not None else None)
+    return LocalVolume(voxels, reference, mask, supports=form.supports if form is not None else None,
+                       home_photo=home_photo)

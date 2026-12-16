@@ -245,29 +245,38 @@ def test_launch_ui_script_opens_workbench(monkeypatch, tmp_path, linked):
     args = ["--sample", str(sample), "--out-dir", str(tmp_path)] if linked else []
     monkeypatch.setattr(sys, "argv", ["launch_ui.py", *args])
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtCore import QTimer
+    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from deepskycraft.ui import workbench
 
     app = QApplication.instance() or QApplication([])
+    # This process also owns the Qt event loop of subsequent workbench tests.
+    loop = QEventLoop()
+    monkeypatch.setattr(app, "exec", loop.exec)
     monkeypatch.setattr(workbench, "QApplication", lambda _: app)
     opened = []
-
+    screens = []
 
     def close_window():
         for window in app.topLevelWidgets():
+            assert not isinstance(window, workbench.Opening)
             if isinstance(window, workbench.DeepSkyCraftWorkbench) and window.isVisible():
+                assert window.opening.window() is window
+                if linked:
+                    assert window.opening.capture is None
                 if linked and window._job is not None:
                     QTimer.singleShot(20, close_window)
                     return
+                screens.append(window.screens.currentWidget() is window.home)
                 opened.append((window.view_selector.currentText(), window._output_dir, window.sample_path))
                 window.close()
-        app.exit()
+        loop.quit()
 
     QTimer.singleShot(0, close_window)
     with pytest.raises(SystemExit) as stopped:
         runpy.run_path(str(ROOT / "scripts" / "launch_ui.py"), run_name="__main__")
     assert stopped.value.code == 0 and [name for name, _, _ in opened] == ["星云预览"]
+    assert screens == [not linked]
     assert opened[0][2] == (sample if linked else None)
     if linked:
         assert opened[0][1] == tmp_path

@@ -66,6 +66,7 @@ def choose_sources(
     intensity = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     star_map = np.zeros_like(intensity)
     reflection = target == "reflection"
+    candidates = np.empty(0, dtype=int)
     if stars.count:
         x, y, z = stars.positions.T
         factor = np.maximum(.01, 1 - z / home)
@@ -73,6 +74,15 @@ def choose_sources(
         row = ((1 - y / factor) * .5 * h).astype(int)
         ok = (col >= 0) & (col < w) & (row >= 0) & (row < h)
         flux = np.maximum(0., stars.intensities * stars.colors.max(axis=1)) * (stars.radii / factor)**2
+        if reflection:
+            # Exclude remote foreground/background objects and very faint
+            # field stars. A measured distance is never moved to fit a lamp.
+            ids = np.flatnonzero(ok & (flux > 0))
+            i, j = row[ids], col[ids]
+            close = np.abs(z[ids] - ref[i, j, 3]) < .24
+            lit = (intensity[i, j] > .18) & (rgb[i, j, 2] > rgb[i, j, 0])
+            ids = ids[close & lit]
+            candidates = ids[flux[ids] >= .10 * flux[ids].max(initial=0.)]
         np.add.at(star_map, (row[ok], col[ok]), flux[ok])
         star_map = cv2.GaussianBlur(star_map, (0, 0), scale * .72)
         star_map /= max(1e-12, float(star_map.max()))
@@ -85,15 +95,24 @@ def choose_sources(
     result = []
     for index in range(2):
         i, j = np.unravel_index(score.argmax(), score.shape)
+        source = None
+        if candidates.size:
+            ranks = score[row[candidates], col[candidates]] * np.sqrt(flux[candidates])
+            source = candidates[ranks.argmax()]
+            i, j = row[source], col[source]
+            candidates = candidates[candidates != source]
         peak = float(intensity[i, j])
         local = rgb[i, j] / max(1e-6, float(rgb[i, j].max()))
         tint = np.array([.61, .83, 1.]) if reflection else np.array([1., .78, .70])
         color = .18 + .45 * local + .37 * tint
-        # Place a finite luminous pocket just inside the measured wall.
-        # The guessed stellar catalogue Z must not put a lamp in front of it.
         radius = (.155 if reflection else .195) * min(1., max(.4, aspect))
-        z = float(ref[i, j, 3]) - (.105 if reflection else .155) - .035 * index
-        center = (float(xx[i, j]) * (1 - z / home), float(yy[i, j]) * (1 - z / home), z)
+        if source is not None:
+            # Use the exact sprite position, including its line-of-sight depth.
+            center = tuple(map(float, stars.positions[source]))
+        else:
+            # For unresolved sources infer a luminous pocket behind the wall.
+            depth = float(ref[i, j, 3]) - (.105 if reflection else .155) - .035 * index
+            center = (float(xx[i, j]) * (1 - depth / home), float(yy[i, j]) * (1 - depth / home), depth)
         power = (5.5 if reflection else 4.3) * min(1., peak / .65)**2
         result.append(Emitter(center, tuple(map(float, color)), radius, power, .62 if reflection else .55))
         # Suppress the whole luminous complex, not just its brightest pixel.
@@ -178,6 +197,31 @@ def _shadow_maps(sigma, sources, aspect, home, cancel_event):
     return vis
 
 
+def _resolve_shadow(sigma, k, low, x, y, z, sources, aspect, home):
+    """Re-integrate only high-contrast shadow boundaries at the voxel centres."""
+    _, h, w = sigma.shape
+    vis = cv2.resize(low, (w, h), interpolation=cv2.INTER_LINEAR)
+    if low.shape[:2] == (h, w):
+        return vis
+    plane = sigma[k]
+    footprint = cv2.resize(plane, low.shape[1::-1], interpolation=cv2.INTER_AREA)
+    unresolved = np.abs(plane - cv2.resize(footprint, (w, h), interpolation=cv2.INTER_LINEAR))
+    # Include both banks of a shadow even when only one contains dense dust.
+    edge = cv2.dilate(vis, None) - cv2.erode(vis, None)
+    priority = np.maximum(edge.max(axis=2), np.minimum(unresolved * .07, .26))
+    gate = np.clip((priority - .035) / .115, 0, 1)
+    rows, cols = np.nonzero(gate > 0)
+    if not len(rows):
+        return vis
+    factor = 1 - z / home
+    weight = gate[rows, cols]
+    for i, lamp in enumerate(sources):
+        tau = optical_depth_to_source(sigma, x[rows, cols]*factor, y[rows, cols]*factor, z, lamp, aspect, home)
+        old = vis[rows, cols, i]
+        vis[rows, cols, i] = old + weight * (np.exp(-tau) - old)
+    return vis
+
+
 def phase_function(mu: np.ndarray, g: float) -> np.ndarray:
     """Henyey-Greenstein relative to an isotropic phase of one."""
     denom = 1 + g*g - 2*g*np.clip(mu, -1., 1.)
@@ -241,7 +285,8 @@ def illuminate_volume(
         weight = through * ds * np.divide(-np.expm1(-tau), tau, out=np.ones_like(tau), where=tau > 0)
         through *= np.exp(-tau)
         direct += grid.voxels[k, ..., :3].astype(np.float32) * weight[..., None]
-        transmittance = cv2.resize(vis[k], (w, h), interpolation=cv2.INTER_LINEAR)
+        transmittance = (_resolve_shadow(sigma, k, vis[k], x, y, z, sources, aspect, home)
+                         if material is not None else cv2.resize(vis[k], (w, h), interpolation=cv2.INTER_LINEAR))
         for i, lamp in enumerate(sources):
             dx = x * (1 - z / home) - lamp.xyz[0]
             dy = y * (1 - z / home) - lamp.xyz[1]

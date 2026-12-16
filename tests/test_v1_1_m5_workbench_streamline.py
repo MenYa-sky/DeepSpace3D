@@ -1,4 +1,4 @@
-"""Three-step workbench and cancellable lightweight dynamic previews."""
+"""Four-page workbench and cancellable lightweight dynamic previews."""
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -50,18 +50,19 @@ def test_workbench_rail_optional_layers_and_cavity(window, photo):
     from PySide6.QtWidgets import QPushButton
 
     workbench, _ = window
-    for step, caption in enumerate(("素材", "运镜", "导出")):
+    for step, caption in enumerate(("素材与重建", "运镜设计", "调色与细节", "检查与导出")):
         button = workbench.step_buttons.button(step)
         assert button.text() == caption
         button.click()
         assert workbench.control_tabs.currentIndex() == step
-        assert workbench.step_count.text() == f"{step + 1:02} / 03"
-    assert len(workbench.step_buttons.buttons()) == workbench.control_tabs.count() == 3
+        assert workbench.step_title.text() == caption
+    assert len(workbench.step_buttons.buttons()) == workbench.control_tabs.count() == 4
     assert set(workbench._layer_labels) == {"starless", "stars"}
     buttons = [button.text() for button in workbench.findChildren(QPushButton)]
     assert "无星图…" in buttons and "恒星图…" in buttons
     assert not any(word in label for label in buttons for word in ("雕刻", "笔刷", "深度图", "厚度图", "中间图"))
-    assert [button.text() for button in workbench.interaction_mode.buttons()] == ["焦点选点", "自由探索 (WASD)"]
+    assert workbench.pick_button.text() == "画面选点"
+    assert [button.text() for button in workbench.interaction_mode.buttons()] == ["退出探索", "自由探索"]
     assert not hasattr(workbench.preview, "brush_mode")
     workbench.step_buttons.button(0).click()
     workbench._source_loaded(photo, *workbench._read_source_preview(photo))
@@ -74,8 +75,8 @@ def test_workbench_rail_optional_layers_and_cavity(window, photo):
 
 
 @pytest.mark.parametrize(("legacy", "mapped"), [
-    ("dual_focus", "multi_focus"), ("s_glide", "elliptical"), ("turntable", "elliptical"),
-    ("cinematic", "elliptical"), ("interstellar", "elliptical"),
+    ("dual_focus", "multi_focus"), ("s_glide", "s_glide"), ("turntable", "turntable"),
+    ("cinematic", "elliptical"), ("interstellar", "interstellar"),
 ])
 def test_workbench_loads_legacy_camera_and_scene_inputs(window, photo, tmp_path, legacy, mapped):
     workbench, app = window
@@ -97,8 +98,10 @@ def test_workbench_loads_legacy_camera_and_scene_inputs(window, photo, tmp_path,
     assert [workbench.camera_mode.itemData(i) for i in range(workbench.camera_mode.count())] == [
         "starship_voyage", "elliptical", "cloud_drift", "cloud_volume", "cloud_reveal", "cloud_immersion",
         "push_in", "breathe", "multi_focus",
-    ]
+    ] + ([legacy] if mapped == legacy else [])
     assert workbench.camera_mode.currentData() == mapped
+    saved = save_project(tmp_path / "loaded.dscraft", workbench._project_state())
+    assert load_project(saved).camera_config.camera_mode == mapped
     if legacy == "dual_focus":
         assert workbench._camera_config().focus_points == points
 
@@ -134,7 +137,7 @@ def test_starship_preview_resizes_floating_planes_and_preserves_export_assets(sc
     monkeypatch.setattr(pipeline, "WgpuHdCloudRenderer", Renderer)
     camera = pipeline.CameraExportConfig(camera_mode="starship_voyage", duration_sec=12)
     frames, fps = pipeline.render_preview_sequence(scene, camera, preview_width=128)
-    assert len(frames) == 144 and fps == 12 and len(frames) / fps == 12
+    assert len(frames) == 288 and fps == 24 and len(frames) / fps == 12
     assert scene._starship_cached is None
     edge, preview = scene._starship_preview_cached
     assert edge == 256 and max(preview.volume.main_depth.shape) == edge

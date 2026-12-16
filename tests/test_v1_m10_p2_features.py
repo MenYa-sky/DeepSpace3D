@@ -25,7 +25,7 @@ from deepskycraft.pipeline import (
     CameraExportConfig, VolumeSceneConfig, build_camera_path_for_scene, export_scene_video,
     prepare_volume_scene, render_camera_route,
 )
-from deepskycraft.project_io import ProjectState, load_project, save_project
+from deepskycraft.project_io import ProjectState, _read_payload, load_project, save_project
 
 
 @pytest.mark.parametrize("memory,ram,width,preview,layers", [
@@ -125,7 +125,7 @@ def fake_batch(monkeypatch, export):
 @pytest.mark.parametrize("cancel_at_frame", [False, True])
 def test_batch_pause_at_frame_and_interrupt(tmp_path, monkeypatch, cancel_at_frame):
     pause, cancel, at_frame, after_frame = (Event() for _ in range(4))
-    path = save_project(tmp_path / "星云.ds3d.json", ProjectState(
+    path = save_project(tmp_path / "星云.dscraft", ProjectState(
         VolumeSceneConfig(tmp_path / "test.png"), CameraExportConfig(out_dir=tmp_path / "out")))
     checkpoint = tmp_path / "batch" / "queue_state.json"
 
@@ -163,7 +163,7 @@ def test_batch_pause_at_frame_and_interrupt(tmp_path, monkeypatch, cancel_at_fra
 def test_queue_retries_and_resume(tmp_path, monkeypatch):
     checkpoint = tmp_path / "queue.json"
     state = ProjectState(VolumeSceneConfig(Path("source.png")), CameraExportConfig(out_dir=tmp_path / "out"))
-    paths = [save_project(tmp_path / f"{name}.ds3d.json", state) for name in ("a", "b", "c", "d")]
+    paths = [save_project(tmp_path / f"{name}.dscraft", state) for name in ("a", "b", "c", "d")]
     attempts = []
 
     def export(scene, config, on_progress):
@@ -217,9 +217,10 @@ def test_cruise_order_holds_and_frustum(n):
 def test_focus_defaults_and_project(tmp_path):
     camera = CameraExportConfig(camera_mode="multi_focus", focus_points=POINTS)
     state = ProjectState(VolumeSceneConfig(Path("image.png")), camera)
-    path = save_project(tmp_path / "巡航.ds3d.json", state)
+    path = save_project(tmp_path / "巡航.dscraft", state)
     assert load_project(path) == state
-    data = json.loads(path.read_text(encoding="utf8"))
+    data = _read_payload(path)
+    path = path.with_suffix(".ds3d.json")
     del data["camera_config"]["focus_points"]
     data["camera_config"]["camera_mode"] = "elliptical"
     path.write_text(json.dumps(data), encoding="utf8")
@@ -288,7 +289,7 @@ def test_workbench_recommendation_and_export(workbench, monkeypatch):
     from deepskycraft.ui import workbench as ui
     w = workbench
     ui._select_data(w.output_width, 3840)
-    w.control_tabs.setCurrentIndex(2)
+    w.control_tabs.setCurrentIndex(3)
     assert "集成显卡" in w.hardware_summary.text() and w.export_hint.isVisible()
     assert w._camera_config().output_width == 3840
     exported = []
@@ -353,10 +354,11 @@ def test_workbench_compose_and_manage_canvas_points(workbench, channels, monkeyp
 
 def test_workbench_batch_pause_retry_and_recovery(workbench, tmp_path, monkeypatch):
     w = workbench
-    w.control_tabs.setCurrentIndex(2)
+    w.control_tabs.setCurrentIndex(3)
+    w.export_modes.group.button(2).click()
     state = ProjectState(VolumeSceneConfig(Path("input.png")), CameraExportConfig(out_dir=tmp_path / "renders"))
-    good = save_project(tmp_path / "good.ds3d.json", state)
-    bad = tmp_path / "bad.ds3d.json"
+    good = save_project(tmp_path / "good.dscraft", state)
+    bad = tmp_path / "bad.dscraft"
     entered, release = Event(), Event()
     calls = []
 

@@ -54,11 +54,11 @@ class CloudForm:
             dust = screen + .38*bell(self.absorber - 2.6*self.width - ripple, 1.7*self.width)
         elif t == "galaxy":
             # The arms reside on the inclined disk. The nuclear bulge alone
-            # extends far out of the plane. Keep the dust in front of the disk.
-            bulge = self.core * bell(self.face, 4.4*self.width)
+            # extends far out of the plane. The thinner absorber crosses it.
+            bulge = self.core * bell((self.face + self.back)*.5, 4.4*self.width)
             far = back + .85*bulge
             face = front*(.70 + .52*self.ridge) + .92*bulge
-            dust = screen
+            dust = bell(self.absorber + .19*ripple, .67*self.width)
         else:  # Remnant. Two intersections converge at the limb.
             far = back + .14*far
             face = front + .14*face
@@ -128,8 +128,24 @@ def fit_form(target, mid, wall, dust, pocket, gas, lane, crest, ridge, observed,
         width = .016 + .018*breadth + .015*core
         face = mid + s*(.029*ridge + .090*core)
         back = mid - s*(.052 + .090*core)
-        absorber = face + .068*s
-        fraction = .43*lane*(1 - core)
+        # mid already contains the fitted disk inclination plus the bulge.
+        # Estimate the plane through the nucleus from opposite sides so the
+        # absorber can cross the bulge, instead of sitting on its front shell.
+        radius = np.sqrt(max(1., var[0]))
+        progress = np.clip(a/radius, -1.5, 1.5)
+        if axes[1, 0] < 0:
+            progress *= -1
+        inclination = np.sqrt(max(0., 1. - var[0]/max(var[1], 1.)))
+        # Anchor the disk to the visible shoulders, including the user's
+        # depth offset. Weight both sides and reject the central bulge.
+        tilt = .125 * inclination * np.tanh(progress)
+        sides = disk * (1. - core)**2
+        offset = np.average(mid - tilt, weights=sides) if np.any(sides) else mid.mean()
+        plane = tilt + offset
+        base = mid*(1 - core) + core*plane
+        absorber = base + s*(.022 + .018*lane)
+        near = .5 + .5*inclination*np.tanh(progress)
+        fraction = lane*(.26 + .24*near)*(1 - .30*core)
     elif target == "remnant":
         cap = _limb(np.maximum(0., signal - np.percentile(signal, 15)).astype('f'))
         radius = s*(.018 + .29*cap)

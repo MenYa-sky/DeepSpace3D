@@ -206,19 +206,37 @@ struct Billboard {
     sweep: vec3<f32>,
 };
 
-// Centre the shutter on the current pose. xy spans half the exposure in
+struct Exposure {
+    sweep: vec3<f32>,
+    shift: vec2<f32>,
+};
+
+// The sweep xy spans half the exposure in
 // units of PSF radius. z is the number of integration samples, or zero
 // for a stationary star. No history buffer or re-projected cloud pixels.
-fn shutter(center: vec3<f32>, half_pixels: f32) -> vec3<f32> {
-    if (scene.half_viewport.x == 0.0 || half_pixels < 0.01) { return vec3<f32>(0.0); }
+fn shutter(center: vec3<f32>, half_pixels: f32) -> Exposure {
+    let still = Exposure(vec3<f32>(0.0), vec2<f32>(0.0));
+    if (scene.half_viewport.x == 0.0 || half_pixels < 0.01) { return still; }
+    let at = scene.view_proj * vec4<f32>(center, 1.0);
     let before = scene.previous * vec4<f32>(center, 1.0);
     let after = scene.following * vec4<f32>(center, 1.0);
-    if (min(before.w, after.w) <= scene.near_plane) { return vec3<f32>(0.0); }
-    let velocity = 0.5 * (after.xy / after.w - before.xy / before.w) * scene.half_viewport;
-    let speed = length(velocity);
-    if (speed <= 1.5) { return vec3<f32>(0.0); }
-    let span = min(64.0, 0.60 * speed * smoothstep(1.5, 9.0, speed));
-    return vec3<f32>(velocity * (0.5 * span / (speed * half_pixels)), max(2.0, ceil(span)));
+    // Clip each half-exposure in homogeneous space. An adjacent *frame*
+    // crossing the near plane must not turn off the visible shutter.
+    let gap = max(0.0, at.w - scene.near_plane);
+    let t0 = min(0.30, gap / max(0.000001, at.w - before.w));
+    let t1 = min(0.30, gap / max(0.000001, at.w - after.w));
+    let a = mix(at, before, t0);
+    let b = mix(at, after, t1);
+    let travel = (b.xy / b.w - a.xy / a.w) * scene.half_viewport;
+    let span = length(travel);
+    let speed = span / max(0.00001, t0+t1);
+    if (speed <= 1.5) { return still; }
+    let length_px = min(64.0, span * smoothstep(1.5, 9.0, speed));
+    // Perspective and near clipping make the two time intervals asymmetric.
+    // Move the quad to the actual midpoint, preserving its normalized kernel.
+    let shift = (0.5 * (a.xy / a.w + b.xy / b.w) - at.xy / at.w) * (length_px / span);
+    return Exposure(vec3<f32>(travel * (0.5 * length_px / (span * half_pixels)),
+                               max(2.0, ceil(length_px))), shift);
 }
 
 fn exposure_sample(i: u32, count: f32) -> vec2<f32> {
@@ -260,11 +278,12 @@ fn billboard(center: vec3<f32>, radius: f32, corner: vec2<f32>, extra: bool) -> 
     let right = normalize(vec3<f32>(scene.view_proj[0].x, scene.view_proj[1].x, scene.view_proj[2].x));
     let up = normalize(vec3<f32>(scene.view_proj[0].y, scene.view_proj[1].y, scene.view_proj[2].y));
     let world = center + size * (corner.x * right + corner.y * up);
-    let sweep = shutter(center, size * scene.focal_pixels / depth);
+    let exposure = shutter(center, size * scene.focal_pixels / depth);
+    let sweep = exposure.sweep;
     var clip = scene.view_proj * vec4<f32>(world, 1.0);
     if (sweep.z > 0.0) {
         let origin = scene.view_proj * vec4<f32>(center, 1.0);
-        clip += vec4<f32>((clip.xy - origin.xy) * abs(sweep.xy), 0.0, 0.0);
+        clip += vec4<f32>((clip.xy - origin.xy) * abs(sweep.xy) + exposure.shift * clip.w, 0.0, 0.0);
     }
     return Billboard(clip, world, fade, sweep);
 }

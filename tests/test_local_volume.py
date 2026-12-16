@@ -174,3 +174,31 @@ def test_foreground_dust_attenuates_only_stars_behind_it():
         assert home[66:].max() > 30
         assert side[:66].max() > .7 * home[:66].max()
         assert side[66:].max() < .25 * home[66:].max()
+
+
+def test_rear_light_in_front_of_a_dust_sheet_keeps_its_flux():
+    # Half of the rear basis lies on the camera side of the absorber.
+    mass = np.zeros((4, 2, 3, 3), "f")
+    mass[[0, 2], ..., 0] = 1
+    mass[1, ..., 2] = 1
+    mass[3, ..., 1] = 1
+    step = np.ones((2, 3), "f")
+    light = np.ones((2, 3, 3), "f")
+    grid = _fit_coefficients(mass, step, light, light * .5, step * 2., None).astype("f")
+    np.testing.assert_allclose(grid[[0, 2], ..., :3], .25, atol=.0005)
+    actual = grid[3, ..., :3] + grid[2, ..., :3] + np.exp(-2.) * grid[0, ..., :3]
+    np.testing.assert_allclose(actual, light, atol=.001)
+
+
+def test_galaxy_dust_and_nucleus_move_with_depth_offset():
+    from deepskycraft.cloud_structure import fit_form
+    y, x = np.mgrid[-1:1:56j, -1:1:84j].astype("f")
+    disk = np.exp(-4*x*x - 12*y*y)
+    rgb = np.repeat(disk[..., None], 3, axis=2)
+    mid = .1*y + .12*disk
+
+    def make(z):
+        return fit_form("galaxy", z, z, z, disk, disk, disk, disk, disk, rgb, disk, .45, .75)
+    first, shifted = make(mid), make(mid+.045)
+    np.testing.assert_allclose(shifted.supports[..., :3].astype('f') - first.supports[..., :3],
+                               .045, atol=.0004)

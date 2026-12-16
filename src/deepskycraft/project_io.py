@@ -6,10 +6,12 @@ from dataclasses import asdict, dataclass
 import json
 import math
 import os
+import zlib
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
+from .camera_track import ViewKey
 from .camera_paths import CAMERA_TEMPLATES, CLOUD_CAMERAS, STARSHIP_ORBIT_RANGE
 from .nebula_depth import LocalEdit
 from .presets import PostProcessConfig
@@ -19,6 +21,10 @@ from .volume_grid import VOLUME_MODES
 if TYPE_CHECKING:
     from .pipeline import CameraExportConfig, VolumeSceneConfig
 
+PROJECT_SUFFIX = ".dscraft"
+LEGACY_SUFFIX = ".ds3d.json"
+_HEADER = b"DeepSkyCraft\x00\x01"
+_MAX_SETTINGS_BYTES = 16 * 1024 * 1024
 _SCHEMA_VERSION = 1
 _LAYER_PATHS = ("starless_path", "stars_path", "depth_map_path", "thickness_map_path")
 
@@ -29,26 +35,82 @@ class ProjectState:
     camera_config: CameraExportConfig
 
 
-def save_project(path: str | Path, state: ProjectState) -> Path:
-    """Publish the complete settings and edits with a same-directory atomic replace."""
-    path = Path(path).expanduser().absolute()
+def is_project_path(path: Path) -> bool:
+    return path.name.lower().endswith((PROJECT_SUFFIX, LEGACY_SUFFIX))
+
+
+def project_name(path: Path) -> str:
+    for suffix in (LEGACY_SUFFIX, PROJECT_SUFFIX):
+        if path.name.lower().endswith(suffix):
+            return path.name[:-len(suffix)] or "project"
+    return path.name
+
+
+def project_save_path(path: Path) -> Path:
+    if path.name.lower().endswith(PROJECT_SUFFIX):
+        return path
+    name = project_name(path)
+    if name.lower().endswith(".json"):
+        name = name[:-5]
+    return path.with_name((name or "project") + PROJECT_SUFFIX)
+
+
+def _project_payload(state: ProjectState) -> dict:
     _validate_settings(state)
     scene, camera = asdict(state.scene_config), asdict(state.camera_config)
     for name in ("sample_path", *_LAYER_PATHS):
         if scene[name] is not None:
             scene[name] = os.fspath(scene[name])
     camera["out_dir"] = os.fspath(camera["out_dir"])
+    if not camera["view_keys"]:
+        del camera["view_keys"]
+    if camera["template_duration_sec"] is None:
+        del camera["template_duration_sec"]
+    if camera["use_track"]:
+        del camera["use_track"]
     if not camera["focus_points"]:
         del camera["focus_points"]
     if not camera["focus_arc_bows"]:
         del camera["focus_arc_bows"]
     if state.camera_config.post_process.temperature == 0:
         del camera["post_process"]["temperature"]
-    return atomic_write_json(path, {"version": _SCHEMA_VERSION, "scene_config": scene, "camera_config": camera})
+    return {"version": _SCHEMA_VERSION, "scene_config": scene, "camera_config": camera}
 
 
-def autosave_path(cache_root: Path) -> Path:
-    path = cache_root.absolute() / "autosave" / "last_session.ds3d.json"
+def save_project(path: str | Path, state: ProjectState) -> Path:
+    """Write a versioned, checksummed settings stream. Originals stay external."""
+    path = project_save_path(Path(path).expanduser().absolute())
+    data = json.dumps(_project_payload(state), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(data) > _MAX_SETTINGS_BYTES:
+        raise ValueError("工程设置过大")
+    return _atomic_write(path, _HEADER + zlib.compress(data))
+
+
+def _read_payload(path: Path) -> dict:
+    with path.open("rb") as stream:
+        if path.name.lower().endswith(LEGACY_SUFFIX):
+            raw = stream.read(_MAX_SETTINGS_BYTES + 1)
+        else:
+            if stream.read(len(_HEADER)) != _HEADER:
+                raise ValueError("无法识别 DeepSkyCraft 工程或版本")
+            decoder = zlib.decompressobj()
+            try:
+                raw = decoder.decompress(stream.read(_MAX_SETTINGS_BYTES + 65536), _MAX_SETTINGS_BYTES + 1)
+            except zlib.error as exc:
+                raise ValueError("工程数据校验失败") from exc
+            if not decoder.eof or decoder.unused_data or stream.read(1):
+                raise ValueError("工程数据不完整或长度异常")
+    if len(raw) > _MAX_SETTINGS_BYTES:
+        raise ValueError("工程设置过大")
+    try:
+        return json.loads(raw.decode("utf-8-sig"))
+    except (RecursionError, ValueError) as exc:
+        raise ValueError("无法读取工程设置") from exc
+
+
+def autosave_path(cache_root: Path, *, legacy: bool = False) -> Path:
+    suffix = LEGACY_SUFFIX if legacy else PROJECT_SUFFIX
+    path = cache_root.absolute() / "autosave" / ("last_session" + suffix)
     if path.resolve() != path or any(p.is_junction() or p.is_symlink() for p in (path, *path.parents)):
         raise ValueError("自动保存目录包含链接")
     return path
@@ -56,27 +118,41 @@ def autosave_path(cache_root: Path) -> Path:
 
 def load_recoverable_session(path: Path) -> ProjectState | None:
     try:
-        state = load_project(path)
-        if state.scene_config.sample_path.exists():
-            return state
+        # Missing inputs can be relinked when the user selects recovery.
+        return load_project(path)
     except (OSError, ValueError, TypeError):
         pass
     return None
 
 
-def atomic_write_json(path: Path, payload: dict) -> Path:
+def recovery_path(cache_root: Path) -> Path | None:
+    for legacy in (False, True):
+        try:
+            path = autosave_path(cache_root, legacy=legacy)
+        except (OSError, ValueError):
+            continue
+        if load_recoverable_session(path) is not None:
+            return path
+    return None
+
+
+def atomic_write_json(path: Path, payload: dict | list) -> Path:
     data = json.dumps(
         payload,
         ensure_ascii=False, indent=2, allow_nan=False,
     )
+    return _atomic_write(path, (data + "\n").encode("utf-8"))
+
+
+def _atomic_write(path: Path, data: bytes) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = None
     try:
         with NamedTemporaryFile(
-            dir=path.parent, prefix=".project-", suffix=".tmp", mode="w", encoding="utf-8", delete=False,
+            dir=path.parent, prefix=".project-", suffix=".tmp", mode="wb", delete=False,
         ) as temporary:
             temporary_path = Path(temporary.name)
-            temporary.write(data + "\n")
+            temporary.write(data)
             temporary.flush()
             os.fsync(temporary.fileno())
         return temporary_path.replace(path)
@@ -88,7 +164,7 @@ def atomic_write_json(path: Path, payload: dict) -> Path:
 def load_project(path: str | Path) -> ProjectState:
     from .pipeline import CameraExportConfig, VolumeSceneConfig
 
-    data = json.loads(Path(path).expanduser().read_text(encoding="utf-8-sig"))
+    data = _read_payload(Path(path).expanduser())
     if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != _SCHEMA_VERSION:
         raise ValueError("Unsupported DeepSkyCraft project version")
     try:
@@ -114,6 +190,8 @@ def load_project(path: str | Path) -> ProjectState:
                 if len(focus) != 2 or not all(math.isfinite(value) for value in focus):
                     raise ValueError(f"{name} must contain two finite coordinates")
                 camera[name] = focus
+        camera["view_keys"] = tuple(ViewKey(**{**key, "eye": tuple(key["eye"])})
+                                    for key in camera.get("view_keys", ()))
         camera["focus_points"] = tuple(tuple(p) for p in camera.get("focus_points", ()))
         camera["focus_arc_bows"] = tuple(camera.get("focus_arc_bows", ()))
         state = ProjectState(VolumeSceneConfig(**scene), CameraExportConfig(**camera))

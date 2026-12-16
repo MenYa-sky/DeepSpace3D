@@ -11,6 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from deepskycraft.project_io import _read_payload
 from deepskycraft import (
     TARGET_PROFILES, TARGET_TYPES, NebulaDepthConfig, PostProcessConfig, TargetProfile,
     detect_target_type, estimate_nebula_depth_and_thickness, load_project, render_preview_sequence,
@@ -162,7 +163,7 @@ def test_offscreen_workbench_target_and_live_preview(photo, tmp_path, monkeypatc
     app = QApplication.instance() or QApplication([])
     window = workbench.DeepSkyCraftWorkbench()
     assert window._cache_root.is_relative_to(tmp_path)
-    project = tmp_path / "preview.ds3d.json"
+    project = tmp_path / "preview.dscraft"
     render_times = []
     with Image.open(photo) as image:
         full_size_photo = image.resize((1680, 1120), Image.Resampling.BICUBIC)
@@ -218,7 +219,7 @@ def test_offscreen_workbench_target_and_live_preview(photo, tmp_path, monkeypatc
         assert not window._live_timer.isActive() and window.play_preview_button.text() == "动态预览"
         assert window.timeline.value() == 0 and window.preview.show_guides
 
-        window.control_tabs.setCurrentIndex(2)
+        window.control_tabs.setCurrentIndex(3)
         window.export_preview_button.click()
         assert window._live_timer.isActive() and window._job is None
         assert len(render_times) == 1
@@ -243,7 +244,8 @@ def test_offscreen_workbench_target_and_live_preview(photo, tmp_path, monkeypatc
         assert window.target_type.currentData() == "reflection" and window.depth_range.value() == 77
         assert window._camera_config().post_process.exposure == 1.2
 
-        legacy = json.loads(project.read_text(encoding="utf-8"))
+        legacy = _read_payload(project)
+        project = project.with_suffix(".ds3d.json")
         del legacy["scene_config"]["target_type"]
         project.write_text(json.dumps(legacy), encoding="utf-8")
         window.open_project_button.click()

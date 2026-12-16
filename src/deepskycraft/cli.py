@@ -123,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
     stereo.add_argument("--dolly", type=float, default=StereoExportConfig().dolly_fraction)
     stereo.add_argument("--wiggle-frames", type=int, default=StereoExportConfig().wiggle_frames)
     stereo.add_argument("--wiggle-fps", type=int, default=StereoExportConfig().wiggle_fps)
-    batch = sub.add_parser("batch", help="Render saved .ds3d.json projects in order")
+    batch = sub.add_parser("batch", help="Render DeepSkyCraft projects (.dscraft or legacy .ds3d.json) in order")
     batch.add_argument("projects", nargs="+", type=Path)
     ui = sub.add_parser("ui", help="Open the PySide6 workbench")
     ui.add_argument("--sample", type=Path, help="Open this photo or sample directory")

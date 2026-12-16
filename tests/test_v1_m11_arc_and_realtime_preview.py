@@ -37,7 +37,7 @@ def test_preview_duration_and_gpu_frames(scene, duration, mode, n, limit, record
     frames, fps = render_preview_sequence(scene, camera, **({"max_frames": limit} if limit else {}))
     elapsed = perf_counter() - start
     record_property("preview_render_seconds", round(elapsed, 3))
-    assert len(frames) == (limit or duration * 12)
+    assert len(frames) == (limit or duration * 24)
     assert len(frames) / fps == pytest.approx(duration)
     assert frames[0].shape[1] == 720
     np.testing.assert_array_equal(frames[0], frames[-1])
@@ -139,6 +139,7 @@ def test_offscreen_dashed_arc_and_real_time_timer(tmp_path, monkeypatch):
         now = 100.0
         monkeypatch.setattr(workbench, "monotonic", lambda: now)
         for count, duration in ((150, 10), (12, 14)):
+            window._set_duration(duration)
             frames = [np.full((6, 6, 3), i, np.uint8) for i in range(count)]
             cache = workbench._LivePreview(None, CameraExportConfig(duration_sec=duration),
                                            frames, count / duration)
@@ -150,7 +151,7 @@ def test_offscreen_dashed_arc_and_real_time_timer(tmp_path, monkeypatch):
             now += duration / 2
             window._show_live_frame()  # A late Qt callback catches up to wall-clock time.
             assert canvas._image.toImage().pixelColor(0, 0).red() == count // 2
-            assert window._timeline_fraction() == pytest.approx(0.5, abs=0.005)
+            assert window.timeline.value() == round((count // 2) * window.timeline.maximum() / (count - 1))
             now += duration / 2
             window._show_live_frame()
             assert canvas._image.toImage().pixelColor(0, 0).red() == window.timeline.value() == 0

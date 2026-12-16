@@ -13,7 +13,7 @@ import time
 
 from .pipeline import _check_video_output_dir, export_scene_video, prepare_volume_scene
 from .cache_manager import workbench_cache_root
-from .project_io import atomic_write_json, load_project
+from .project_io import atomic_write_json, is_project_path, load_project, project_name
 
 BatchProgress = Callable[[int, int, Path, str, str], None]
 
@@ -34,7 +34,7 @@ class _BatchCancelled(Exception):
 
 def _job_output_dir(root: Path, project: Path) -> Path:
     # Every job writes key frames and metrics with the same filenames.
-    name = project.name[:-len(".ds3d.json")] or "project"
+    name = project_name(project)
     if name in (".", ".."):
         name = "project"
     root.mkdir(parents=True, exist_ok=True)
@@ -153,8 +153,8 @@ def _run_queue(
         check_cancelled()
         notify("project", "")
         check_cancelled()
-        if not path.name.lower().endswith(".ds3d.json"):
-            raise ValueError("Expected a .ds3d.json project")
+        if not is_project_path(path):
+            raise ValueError("Expected a DeepSkyCraft project (.dscraft or legacy .ds3d.json)")
         state = load_project(path)
         check_cancelled()
         scene = prepare_volume_scene(state.scene_config, on_progress=progress)

@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image
 import pytest
 
+from deepskycraft.project_io import _read_payload
 from deepskycraft import CameraPose, ProjectState, StarField, load_project, save_project
 from deepskycraft.astro_catalog import GaiaSource
 from deepskycraft.camera_paths import STARSHIP_APPROACH_END, STARSHIP_ORBIT_END
@@ -91,10 +92,11 @@ def test_target_aware_sweep_and_project_cavity_round_trip(tmp_path):
     scene = prepare_volume_scene(cfg)
     camera = CameraExportConfig(camera_mode="starship_voyage")
     state = ProjectState(cfg, camera)
-    project = save_project(tmp_path / "voyage.ds3d.json", state)
+    project = save_project(tmp_path / "voyage.dscraft", state)
     assert load_project(project) == state
     assert scene.depth_config.cavity_mode
-    data = json.loads(project.read_text(encoding="utf-8"))
+    data = _read_payload(project)
+    project = project.with_suffix(".ds3d.json")
     data["scene_config"].pop("cavity_mode")
     data["camera_config"]["orbit_deg"] = 90
     project.write_text(json.dumps(data), encoding="utf-8")

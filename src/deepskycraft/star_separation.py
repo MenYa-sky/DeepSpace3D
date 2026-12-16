@@ -47,6 +47,7 @@ class StarSeparationConfig:
     hipparcos_sources: Sequence[GaiaSource] | None = None
     min_parallax_snr: float = 3.0
     deeper_starfield: bool = False
+    preserve_galaxy_core: bool = False
 
     def __post_init__(self) -> None:
         default_camera_z(self.fov_y_deg)
@@ -459,7 +460,8 @@ def _remaining_cores(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.column_stack((x[closed], y[closed])).astype(np.float32), np.maximum(width, 1.25)
 
 
-def _saturated_cores(composite: np.ndarray, peaks: np.ndarray, widths: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _saturated_cores(composite: np.ndarray, peaks: np.ndarray, widths: np.ndarray, *,
+                     preserve_galaxy_core=False) -> tuple[np.ndarray, np.ndarray]:
     """Recover clipped stellar plateaus that lack a detectable compact maximum."""
     luma = cv2.cvtColor(composite, cv2.COLOR_RGB2GRAY)
     _, _, stats, centers = cv2.connectedComponentsWithStats((luma >= 0.90).astype(np.uint8))
@@ -472,14 +474,56 @@ def _saturated_cores(composite: np.ndarray, peaks: np.ndarray, widths: np.ndarra
         distance = max(7, 1.2 * max(width, height))
         cols = np.rint(x + distance * np.cos(angles)).astype(int).clip(0, luma.shape[1]-1)
         rows = np.rint(y + distance * np.sin(angles)).astype(int).clip(0, luma.shape[0]-1)
-        if luma[round(y), round(x)] - np.percentile(luma[rows, cols], 80) < 0.085:
+        ring = luma[rows, cols]
+        # A resolved galactic nucleus can also saturate. A large plateau
+        # on an extended luminous pedestal cannot be a single stellar PSF.
+        # Leave the compact detections on that pedestal intact.
+        if (preserve_galaxy_core and min(width, height) >= max(10, .018 * min(luma.shape))
+                and np.percentile(ring, 25) > .32):
+            continue
+        if luma[round(y), round(x)] - np.percentile(ring, 80) < 0.085:
             continue
         # Replace any false peaks on the plateau rim with its centroid.
         radius = 0.55 * max(width, height)
         keep = np.hypot(peaks[:, 0] - x, peaks[:, 1] - y) > radius
+        if not preserve_galaxy_core and area >= 40:
+            # A blue reflection ridge or a companion can pull the 90%
+            # contour off the actual star. Prefer a single well-resolved
+            # inner plateau, never the midpoint of two saturated peaks.
+            patch = luma[top:top+height, left:left+width]
+            _, _, cores, xy = cv2.connectedComponentsWithStats((patch >= .98).astype(np.uint8))
+            large = np.flatnonzero(cores[1:, cv2.CC_STAT_AREA] >= max(6, .08 * area)) + 1
+            if len(large) == 1:
+                cx, cy = xy[large[0]] + (left, top)
+                if 1.0 < math.hypot(cx - x, cy - y) < .35 * radius:
+                    x, y = cx, cy
         peaks = np.concatenate((peaks[keep], np.array([[x, y]], dtype=np.float32)))
         widths = np.append(widths[keep], np.float32(max(1.5, 0.52 * radius)))
     return peaks, widths
+
+
+def _galaxy_peaks(luma: np.ndarray, peaks: np.ndarray, widths: np.ndarray):
+    """Separate compact contrast from a resolved bulge, including satellite nuclei."""
+    x, y = np.rint(peaks).astype(np.intp).T
+    angles = np.arange(24) * math.tau / 24
+    # Keep the outer probe well outside the three-pixel core on small previews.
+    scale = max(7.5, .010 * min(luma.shape))
+
+    def ring(radius):
+        cols = (x[:, None] + np.rint(radius * np.cos(angles)).astype(int)).clip(0, luma.shape[1]-1)
+        rows = (y[:, None] + np.rint(radius * np.sin(angles)).astype(int)).clip(0, luma.shape[0]-1)
+        return luma[rows, cols]
+
+    # A companion can have a tiny saturated peak on a very broad pedestal.
+    # A bright foreground star on the pedestal still has a steep inner profile.
+    pedestal, shoulder = np.quantile(ring(scale), [.25, .80], axis=1)
+    extended = pedestal > .44
+    inner = np.quantile(ring(max(3., .32 * scale)), .65, axis=1)
+    excess = luma[y, x] - inner
+    keep = ~extended | (excess > np.maximum(.055, .55 * (luma[y, x] - pedestal)))
+    # A star beside the nucleus can borrow its slope when fitting wings.
+    # Keep its compact footprint, but don't grow it across the bright side.
+    return peaks[keep], widths[keep], (shoulder > .44)[keep]
 
 
 def _suppress_bright_star_halos(
@@ -1007,10 +1051,19 @@ def separate_stars_and_nebula(
         peak_xy, sigma_px = _detect_peaks(stars_rgb)
     else:
         peak_xy, sigma_px = _detect_peaks(composite)
-        peak_xy, sigma_px = _saturated_cores(composite, peak_xy, sigma_px)
+        peak_xy, sigma_px = _saturated_cores(composite, peak_xy, sigma_px,
+                                             preserve_galaxy_core=config.preserve_galaxy_core)
+        galaxy = cv2.cvtColor(composite, cv2.COLOR_RGB2GRAY) if config.preserve_galaxy_core else None
+        if galaxy is not None and len(peak_xy):
+            peak_xy, sigma_px, on_bulge = _galaxy_peaks(galaxy, peak_xy, sigma_px)
         if len(peak_xy):
-            starless = _remove_cores(composite, peak_xy, _repair_widths(composite, peak_xy, sigma_px))
+            repair = _repair_widths(composite, peak_xy, sigma_px)
+            if galaxy is not None:
+                repair[on_bulge] = sigma_px[on_bulge]
+            starless = _remove_cores(composite, peak_xy, repair)
             extra_xy, extra_width = _remaining_cores(starless)
+            if galaxy is not None and len(extra_xy):
+                extra_xy, extra_width, extra_bulge = _galaxy_peaks(galaxy, extra_xy, extra_width)
             if len(extra_xy):
                 starless = _remove_cores(starless, extra_xy, extra_width)
                 # A residual on an existing star needs a larger repair, but
@@ -1018,7 +1071,11 @@ def separate_stars_and_nebula(
                 new = cKDTree(peak_xy).query(extra_xy)[0] > 3
                 peak_xy = np.concatenate((peak_xy, extra_xy[new]))
                 sigma_px = np.concatenate((sigma_px, extra_width[new]))
-            starless = _suppress_bright_star_halos(composite, starless, peak_xy, sigma_px)
+                if galaxy is not None:
+                    on_bulge = np.concatenate((on_bulge, extra_bulge[new]))
+            # Radial falloff across a bulge belongs to the galaxy, not the PSF.
+            halo = ~on_bulge if galaxy is not None else slice(None)
+            starless = _suppress_bright_star_halos(composite, starless, peak_xy[halo], sigma_px[halo])
         else:
             starless = composite
         stars_rgb = composite - starless

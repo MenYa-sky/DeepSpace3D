@@ -94,7 +94,7 @@ def test_exported_web_slice_profiles_match_gpu(scene, tmp_path):
         np.testing.assert_array_equal(slices[:main, 0], -slices[:main, 0][::-1])
 
 
-def test_explore_settles_cancels_and_reuses_gpu(scene, tmp_path, monkeypatch):
+def test_explore_settles_cancels_and_reuses_gpu(scene, tmp_path, monkeypatch, wait_gui):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
@@ -121,6 +121,7 @@ def test_explore_settles_cancels_and_reuses_gpu(scene, tmp_path, monkeypatch):
         window.exposure.setValue(125)
         window.explore_button.click()
         canvas = window.preview
+        wait_gui(lambda: window._explore_display_pose is not None)
         timer = window._explore_settle_timer
         assert calls[-1][2].shape[1] == 720 and timer.isActive()
         QTest.keyPress(canvas, Qt.Key.Key_W)
@@ -135,7 +136,7 @@ def test_explore_settles_cancels_and_reuses_gpu(scene, tmp_path, monkeypatch):
         assert not timer.isActive()
         QTest.mouseMove(canvas, start + QPoint(19, 8))
         QTest.mouseRelease(canvas, left, pos=start + QPoint(19, 8))
-        QTest.qWait(timer.interval() + 110)
+        wait_gui(lambda: canvas._image.width() == 1280)
         renderer, pose, frame = calls[-1]
         assert frame.shape[1] == canvas._image.width() == 1280
         assert pose == calls[-2][1] and all(item[0] is renderer for item in calls)
@@ -144,6 +145,7 @@ def test_explore_settles_cancels_and_reuses_gpu(scene, tmp_path, monkeypatch):
         assert canvas._image.toImage().pixelColor(x, y).getRgb()[:3] == tuple(graded[y, x])
         assert sum(f.shape[1] == 1280 for _, _, f in calls) == 1 and not timer.isActive()
         QTest.keyClick(canvas, Qt.Key.Key_D)
+        wait_gui(lambda: canvas._image.width() == 720)
         assert calls[-1][2].shape[1] == 720 and timer.isActive()
         window.explore_exit_button.click()
         assert not timer.isActive()

@@ -33,7 +33,7 @@ def open_project(window, folder, camera, target="reflection"):
     source = folder / "M45.png"
     Image.new("RGB", (40, 30), "navy").save(source)
     config = VolumeSceneConfig(source, use_gaia=False, target_type=target)
-    project = save_project(folder / "input.ds3d.json", ProjectState(config, camera))
+    project = save_project(folder / "input.dscraft", ProjectState(config, camera))
     window._project_loaded(project, (load_project(project), window._read_source_preview(source)[0]))
 
 
@@ -46,7 +46,7 @@ def test_preserves_motion_until_that_slider_changes(window, tmp_path, monkeypatc
     assert window.dolly.value() == round(dolly * 100)
     assert window.orbit.value() == round(angle)
     assert window.orbit_value.text() == f"{angle:g}°"
-    saved = tmp_path / "saved.ds3d.json"
+    saved = tmp_path / "saved.dscraft"
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(saved), ""))
     window._save_project()
     assert load_project(saved).camera_config == camera
@@ -78,20 +78,20 @@ def test_reveal_travel_is_independent_of_the_standard_slider(window, tmp_path):
 
 
 @pytest.mark.parametrize(("target", "angle"), [("galaxy", 45), ("auto", 32)])
-def test_starship_auto_survives_snapshot_and_mode_changes(window, tmp_path, target, angle):
+def test_starship_auto_survives_history_and_mode_changes(window, tmp_path, target, angle):
     camera = CameraExportConfig(camera_mode="starship_voyage", duration_sec=25)
     open_project(window, tmp_path, camera, target)
     assert window._camera_config() == camera
     assert (window.orbit.minimum(), window.orbit.maximum(), window.orbit.value()) == (15, 60, angle)
     assert window.orbit_value.text() == f"自动 {angle}°"
-    window._save_snapshot("A")
+    window._record_edit()
     window.orbit.setValue(54)
-    window._save_snapshot("B")
-    window._toggle_snapshot()
+    window._record_edit()
+    window._history_move(-1)
     window._select_camera_mode("elliptical")
     window._select_camera_mode("starship_voyage")
     assert window._camera_config() == camera
-    window._toggle_snapshot()
+    window._history_move(1)
     assert window._camera_config() == replace(camera, orbit_deg=54)
     other = CameraExportConfig(camera_mode="push_in", duration_sec=6)
     open_project(window, tmp_path, other)

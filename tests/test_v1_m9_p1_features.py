@@ -27,7 +27,7 @@ from deepskycraft.pipeline import (
     inspect_scene_quality, prepare_volume_scene, render_auxiliary_view, render_camera_route,
 )
 from deepskycraft.presets import PostProcessConfig, apply_post_process
-from deepskycraft.project_io import ProjectState, autosave_path, load_project, save_project
+from deepskycraft.project_io import ProjectState, _read_payload, autosave_path, load_project, save_project
 from deepskycraft.user_presets import UserPresets
 from deepskycraft.video_export import resolve_output_dimensions
 
@@ -63,9 +63,10 @@ def test_project_compatibility(tmp_path):
                             thickness_map_path=tmp_path / "thin.png", astrometry_hint="猎户座")
     camera = CameraExportConfig(aspect_preset="custom:2.39:1", post_process=PostProcessConfig(temperature=-0.6))
     state = ProjectState(cfg, camera)
-    path = save_project(tmp_path / "project.ds3d.json", state)
+    path = save_project(tmp_path / "project.dscraft", state)
     assert load_project(path) == state
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = _read_payload(path)
+    path = path.with_suffix(".ds3d.json")
     del data["camera_config"]["post_process"]["temperature"]
     data["camera_config"]["aspect_preset"] = "original"
     for name in ("depth_map_path", "thickness_map_path", "astrometry_hint"):
@@ -292,12 +293,13 @@ def test_workbench_workflows(source, tmp_path, monkeypatch, preset_path):
         snapshot = autosave_path(root)
         assert load_project(snapshot).camera_config == window._camera_config()
         disposable = catalog_entry(root)
-        window.control_tabs.setCurrentIndex(2)
+        window.settings_button.click()
         window.clean_cache_button.click()
+        window.settings_dialog.close()
         wait_job(window)
         assert snapshot.is_file() and not disposable.exists() and "5.0 GB" in window.cache_label.text()
         window._job_progress(45, 100, "render")
-        assert "预计剩余" in window.statusBar().currentMessage()
+        assert "约剩" in window.progress_card.elapsed.text() and "45%" in window.progress_card.elapsed.text()
         window.temperature.setValue(-23)
     finally:
         window.close()

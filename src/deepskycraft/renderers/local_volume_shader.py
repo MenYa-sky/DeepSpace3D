@@ -104,7 +104,19 @@ fn fine_support(ray: vec3<f32>, dir: vec3<f32>, clip: vec2<f32>,
     let band = textureSampleLevel(detail_bands, smooth_sampler, uv, 0.0);
     // Estimate the ray footprint in both texture resolutions. Taper each
     // octave before aliasing in the preview or at oblique viewing angles.
-    let pitch = 0.5 * distance / ((1.0 - z / scene.home_z) * scene.focal_pixels * max(0.45, -dir.z));
+    // On an inclined fold, a pixel spans more surface as its ray becomes
+    // tangent. Account for the implicit intersection uv = ray_uv(z(uv)).
+    let texel = 1.0 / vec2<f32>(textureDimensions(supports));
+    let dx = vec2<f32>(texel.x, 0.0);
+    let dy = vec2<f32>(0.0, texel.y);
+    let gradient = 0.5 * vec2<f32>(
+        textureSampleLevel(supports, smooth_sampler, uv+dx, 0.0)[layer]
+        - textureSampleLevel(supports, smooth_sampler, uv-dx, 0.0)[layer],
+        textureSampleLevel(supports, smooth_sampler, uv+dy, 0.0)[layer]
+        - textureSampleLevel(supports, smooth_sampler, uv-dy, 0.0)[layer]) / texel;
+    let slope = dot(gradient, (ray_uv(ray, z+.005) - ray_uv(ray, z-.005)) * 100.0);
+    let stretch = 1.0 / clamp(1.0 - slope, .25, 1.0);
+    let pitch = 0.5 * distance * stretch / ((1.0 - z / scene.home_z) * scene.focal_pixels * max(0.45, -dir.z));
     let footprint = pitch * f32(textureDimensions(detail_bands).y);
     let resolved = 1.0 - smoothstep(0.72, 1.55, footprint);
     let weight = gate * resolved * visibility_to(uv, z, transmission);
@@ -117,9 +129,12 @@ fn fine_support(ray: vec3<f32>, dir: vec3<f32>, clip: vec2<f32>,
         let close = smoothstep(1.65, 3.25, scene.zoom_factor);
         // Favour native, tangent-coherent fine structure over the broad
         // ridge near the lens. Neither the sky nor the star atlas is sharpened.
-        let fine_gain = (1.25 + 1.18*band.g) + close * (.14 + .27*band.g);
-        amount = fine_gain*band.r + (.97 - .31*close)*band.a
-               + (1.65 + .65*close)*native_weight*original;
+        let fine_gain = (1.25 + 1.18*band.g) + close * (.14 + .52*band.g);
+        // The broader measured ridge overlaps the narrow residual. Let it
+        // reinforce that one edge, never project an independent second lip.
+        let aligned_ridge = sign(band.r) * clamp(sign(band.r)*band.a, 0.0, .85*abs(band.r));
+        amount = fine_gain*band.r + (.97 - .31*close)*aligned_ridge
+               + (1.65 + close*(.65 + .60*band.g))*native_weight*original;
     } else {
         // A narrow, finite density lobe around the near crease. The outer
         // taps follow the sightline through its thickness as the eye passes.

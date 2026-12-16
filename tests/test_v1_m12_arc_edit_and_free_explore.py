@@ -14,7 +14,7 @@ from deepskycraft.camera_paths import pose_stays_within_frustum, sample_focus_ar
 from deepskycraft.contracts import default_camera_z
 from deepskycraft.free_explore import FreeExploreCamera
 from deepskycraft.pipeline import CameraExportConfig, VolumeSceneConfig
-from deepskycraft.project_io import ProjectState, load_project, save_project
+from deepskycraft.project_io import ProjectState, _read_payload, load_project, save_project
 
 
 POINTS = ((-0.38, -0.12), (0.38, -0.12), (0.25, 0.32))
@@ -66,9 +66,10 @@ def test_edited_arc_matches_camera_and_rendered_loop(scene, mode, count, bow):
 def test_project_roundtrip_old_projects_and_bow_limits(tmp_path, photo):
     state = ProjectState(VolumeSceneConfig(photo), CameraExportConfig(camera_mode="multi_focus",
                          focus_points=POINTS, focus_arc_bows=(-0.25, 0.62)))
-    path = save_project(tmp_path / "arc.ds3d.json", state)
+    path = save_project(tmp_path / "arc.dscraft", state)
     assert load_project(path) == state
-    data = json.loads(path.read_text(encoding="utf8"))
+    data = _read_payload(path)
+    path = path.with_suffix(".ds3d.json")
     del data["camera_config"]["focus_arc_bows"]
     path.write_text(json.dumps(data), encoding="utf8")
     assert load_project(path).camera_config == replace(state.camera_config, focus_arc_bows=())
@@ -196,7 +197,7 @@ def test_drag_markers_and_midpoint_in_workbench(window, mode, count):
         assert w.point_list.count() == 0
 
 
-def test_workbench_explore_idle_capture_and_release(window, tmp_path, monkeypatch):
+def test_workbench_explore_idle_capture_and_release(window, tmp_path, monkeypatch, wait_gui):
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QFileDialog
@@ -219,11 +220,13 @@ def test_workbench_explore_idle_capture_and_release(window, tmp_path, monkeypatc
     w, canvas = window, window.preview
     w.explore_button.click()
     assert w.explore_safe.isChecked() and w.explore_bar.isVisible()
+    wait_gui(lambda: w._explore_display_pose is not None)
     assert len(frames) == len(uploaded) == 1 and not w._explore_timer.isActive()
     home = frames[0][1]
     QTest.keyPress(canvas, Qt.Key.Key_W)
     QTest.qWait(75)
     QTest.keyRelease(canvas, Qt.Key.Key_W)
+    wait_gui(lambda: w._explore_display_pose == w._explore_camera.to_pose())
     assert frames[-1][1].eye[2] < home.eye[2] and not w._explore_timer.isActive()
     left = Qt.MouseButton.LeftButton
     start = canvas.rect().center()
@@ -233,6 +236,7 @@ def test_workbench_explore_idle_capture_and_release(window, tmp_path, monkeypatc
     QTest.mouseRelease(canvas, left, pos=end)
     QTest.qWait(50)
     assert w._explore_camera.yaw_deg > 0 and w._explore_camera.pitch_deg > 0
+    wait_gui(lambda: w._explore_display_pose == w._explore_camera.to_pose())
     idle_count = len(frames)
     QTest.qWait(50)
     assert len(frames) == idle_count and len(uploaded) == 1 and not closed
@@ -240,6 +244,7 @@ def test_workbench_explore_idle_capture_and_release(window, tmp_path, monkeypatc
     destination = tmp_path / "explored.png"
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(destination), "PNG"))
     w.explore_save.click()
+    wait_gui(lambda: w._capture_job is None)
     with Image.open(destination) as img:
         assert img.format == "PNG" and max(img.size) >= 1920
     assert frames[-1][1] == frames[-2][1] and frames[-1][1] != home
@@ -248,16 +253,20 @@ def test_workbench_explore_idle_capture_and_release(window, tmp_path, monkeypatc
     w.explore_save.click()
     assert "不能覆盖" in w.statusBar().currentMessage() and len(uploaded) == 2
     QTest.keyClick(canvas, Qt.Key.Key_R)
+    wait_gui(lambda: w._explore_display_pose == home)
     assert frames[-1][1] == home
     w.explore_exit_button.click()
+    wait_gui(lambda: len(closed) == 2)
     assert closed == [uploaded[1], uploaded[0]]
     assert w.focus_mode_button.isChecked() and canvas.show_guides and not w.explore_bar.isVisible()
     w.explore_button.click()
+    wait_gui(lambda: w._explore_display_pose is not None)
     w._source_loaded(None, None)
+    wait_gui(lambda: len(closed) == 3)
     assert closed[-1] is uploaded[-1] and not w.explore_button.isEnabled()
 
 
-def test_volume_unprotected_back_view_and_window_close(window, photo):
+def test_volume_unprotected_back_view_and_window_close(window, photo, wait_gui, monkeypatch):
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
 
@@ -268,18 +277,32 @@ def test_volume_unprotected_back_view_and_window_close(window, photo):
     w._restore_scene_settings(cfg)
     w._scene_built(w._scene_config(), scene)
     w._sync_actions()
+    from contextlib import contextmanager
+    from deepskycraft.ui import workbench
+    handles = []
+
+    @contextmanager
+    def tracked(*args, **kwargs):
+        with pipeline.preview_renderer(*args, **kwargs) as pair:
+            handles.append(pair)
+            yield pair
+
+    monkeypatch.setattr(workbench, "preview_renderer", tracked)
     w.explore_button.click()
-    renderer = w._explore_renderer
-    assert w._explore_config.step_count == 96
+    wait_gui(lambda: w._explore_display_pose is not None)
+    renderer, config = handles[0]
+    assert config.step_count == 96
     w.explore_safe.click()
     camera = w._explore_camera
     camera.step(8, "W")
     camera.rotate(180 / 0.16, 0)
     w._explore_tick()
+    wait_gui(lambda: w._explore_display_pose == camera.to_pose())
     assert w._explore_display_pose.eye[2] < scene.volume.bounds_min[2]
     assert w._explore_display_pose.target[2] > camera.eye[2]
     w.explore_safe.click()
     assert camera.safe_bounds and camera.yaw_deg == 0
     QTest.keyPress(w.preview, Qt.Key.Key_D)
     w.close()
+    wait_gui(lambda: renderer._closed)
     assert renderer._closed and not w._explore_timer.isActive()

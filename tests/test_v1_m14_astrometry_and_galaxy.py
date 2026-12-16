@@ -270,7 +270,13 @@ def test_offscreen_build_stages_and_immediate_cancel(tmp_path, monkeypatch, solv
     monkeypatch.setattr(pipeline, "query_gaia_dr3_cone", lambda *a, **kw: ())
     monkeypatch.setattr(pipeline, "query_hipparcos_cone", lambda *a, **kw: ())
     messages = []
-    window.statusBar().messageChanged.connect(messages.append)
+    update_phase = window.progress_card.update_phase
+
+    def capture_phase(message, *args):
+        messages.append(message)
+        update_phase(message, *args)
+
+    monkeypatch.setattr(window.progress_card, "update_phase", capture_phase)
 
     def wait_until(predicate):
         deadline = time.monotonic() + 5
@@ -299,7 +305,8 @@ def test_offscreen_build_stages_and_immediate_cancel(tmp_path, monkeypatch, solv
             return ()
 
         monkeypatch.setattr(pipeline, "query_gaia_dr3_cone", hanging_catalog)
-        window.build_button.click()
+        assert window.next_step.isVisible() and window.rebuild_button.isVisible()
+        window.rebuild_button.click()
         wait_until(entered.is_set)
         assert window.cancel_build_button.isVisible() and window.cancel_build_button.isEnabled()
         window.cancel_build_button.click()
@@ -309,7 +316,7 @@ def test_offscreen_build_stages_and_immediate_cancel(tmp_path, monkeypatch, solv
         release.set()
         wait_until(lambda: not window._retiring_jobs)
         assert window.scene is scene and window.statusBar().currentMessage() == "已取消构建"
-        window.build_button.click()
+        window.rebuild_button.click()
         wait_until(lambda: window._job is None)
         assert window.scene is not scene
     finally:

@@ -65,6 +65,8 @@ def test_material_geometry_responds_to_observed_shape():
         return fit_form(t, z, z+.07, z+.25, signal, signal, lane, ring, signal, rgb, z+.8, 1., .8)
     galaxy = fit("galaxy", disk)
     assert galaxy.width[48, 48] > 1.3 * galaxy.width[14, 14]
+    assert galaxy.absorber[48, 48] < galaxy.face[48, 48]
+    assert galaxy.absorber[58, 48] > galaxy.absorber[38, 48]
     shell = fit("remnant", ring)
     assert (shell.face-shell.back)[48, 48] > (shell.face-shell.back)[48, 86] + .15
     dark = fit("dark_dust", disk)
@@ -231,11 +233,24 @@ def test_fast_stars_have_one_smooth_exposure_and_keep_flux(shots, photographic):
         gpu.upload_scene(volume, star, sprites)
         still = gpu.render_frame(poses[1], cfg)
         exposed = gpu.render_frame(poses[1], moving)
+        # The adjacent frame, but not this exposure, has just crossed
+        # the lens. A vertical streak should survive that boundary.
+        crossing = []
+        for z in (.051, .049):
+            shutter = replace(cfg, shutter_poses=(
+                CameraPose((0., -.15, home), (0., -.15, 0.)),
+                CameraPose((0., .15, z), (0., .15, z-1.))))
+            crossing.append(gpu.render_frame(poses[1], shutter))
         static = replace(cfg, shutter_poses=(poses[1], poses[1]))
         np.testing.assert_array_equal(still, gpu.render_frame(poses[1], static))
     def signal(frame):
         return np.maximum(0, frame-sky) / np.maximum(1, 255-sky)
     a, b = signal(still), signal(exposed)
+    for frame in crossing:
+        stripe = signal(frame)
+        assert stripe.max() < .75 * a.max()
+        np.testing.assert_allclose(stripe.sum((0, 1)), a.sum((0, 1)), rtol=.09)
+    assert np.abs(crossing[0].astype(float) - crossing[1]).max() <= 2
     np.testing.assert_allclose(b.sum((0, 1)), a.sum((0, 1)), rtol=.08)
     assert b.max() < .65*a.max()
     line = b[198].mean(axis=1)
@@ -272,6 +287,9 @@ def test_measured_ridge_has_one_projection_and_near_clip_keeps_base_band(shots):
         # Neither receiver intersects the central ray beyond the near plane.
         # The underlying measured photograph must retain its full contrast.
         native.fill(0)
+        bands[:, w//2:w//2+2, 3] = .18
+        np.testing.assert_array_equal(render(), base)
+        bands.fill(0)
         supports[..., 1:3] = .63
         bands[..., 0] = .21
         np.testing.assert_array_equal(render()[127:137, 187:197], base[127:137, 187:197])
@@ -299,3 +317,107 @@ def test_cli_passes_explicit_target_to_the_renderer(monkeypatch, tmp_path):
     assert cli.main(["render", "--sample", "M45.jpg", "--no-gaia", "--camera", "cloud_immersion",
                      "--target-type", "dark_dust", "--out-dir", str(tmp_path)]) == 0
     assert captured == [("dark_dust", "cloud_immersion")]
+
+
+def test_selective_shadows_match_thin_lane_better_than_bilinear():
+    from deepskycraft.cloud_lighting import _coordinates, _resolve_shadow, optical_depth_to_source
+
+    h, w, d = 36, 288, 12
+    home, aspect = default_camera_z(), 1.5
+    sigma = np.zeros((d,h,w), dtype="f")
+    sigma[3:8, :, 142:145] = 11.
+    lamps = (Emitter((.01, .04, .49), (1., 1., 1.), .1, 2., .5),)*2
+    low = _shadow_maps(sigma, lamps, aspect, home, None)
+    x,y,z,_ = _coordinates(sigma.shape, aspect, home)
+    k = 2
+    factor = 1-z[k]/home
+    ref = np.exp(-optical_depth_to_source(sigma, x*factor, y*factor, z[k], lamps[0], aspect, home))
+    before = cv2.resize(low[k], (w,h))[:,:,0]
+    after = _resolve_shadow(sigma, k, low[k], x, y, z[k], lamps, aspect, home)[:,:,0]
+    assert np.abs(after-ref).mean() < .7*np.abs(before-ref).mean()
+
+
+def test_saturated_nucleus_stays_in_galaxy_but_compact_stars_separate():
+    from deepskycraft.star_separation import _saturated_cores
+
+    y, x = np.indices((560, 640), dtype="f")
+    disk = .06 + .93 * np.exp(-((x-260)/95)**2 - ((y-200)/79)**2)
+    # Tight stellar peak on the bulge plus an isolated saturated foreground star.
+    disk += .65 * np.exp(-((x-316)**2 + (y-202)**2)/3)
+    disk += 1.50 * np.exp(-((x-492)**2 + (y-146)**2)/100)
+    rgb = np.repeat(disk.clip(0., 1.)[..., None], 3, axis=2)
+    stars = np.array([[316., 202.]], dtype="f")
+    widths = np.ones(1, dtype="f")
+    old, _ = _saturated_cores(rgb, stars, widths)
+    keep, _ = _saturated_cores(rgb, stars, widths, preserve_galaxy_core=True)
+    assert np.min(np.linalg.norm(old - (260, 200), axis=1)) < 1.
+    assert len(keep) == 2
+    assert np.min(np.linalg.norm(keep - (316, 202), axis=1)) < 1.
+    assert np.min(np.linalg.norm(keep - (492, 146), axis=1)) < 1.
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_companion_nucleus_does_not_leave_a_hole_beside_foreground_stars(scale):
+    from deepskycraft.contracts import SceneImageSet
+    from deepskycraft.star_separation import StarSeparationConfig, separate_stars_and_nebula
+
+    y, x = np.indices((420 * scale, 640 * scale), dtype="f") / scale
+    r2 = (x-164)**2 + (y-92)**2
+    # Tiny saturated centre on a broad satellite, well away from the main bulge.
+    base = .12 + .855*np.exp(-((x-356)/80)**2 - ((y-257)/65)**2)
+    base += .76*np.exp(-((x-164)/23)**2 - ((y-92)/16)**2) + .12*np.exp(-r2/3)
+    photo = base.copy()
+    for cx, cy in [(177, 90), (159, 104), (151, 85)]:
+        photo += .34*np.exp(-((x-cx)**2 + (y-cy)**2)/1.5)
+    photo += 1.25*np.exp(-((x-515)**2 + (y-90)**2)/12)
+    rgb = np.repeat(photo.clip(0, 1)[..., None], 3, axis=2)
+    result = separate_stars_and_nebula(SceneImageSet("satellite", rgb),
+                                       StarSeparationConfig(preserve_galaxy_core=True))
+    assert result.starless[r2 < 36].mean() > base[r2 < 36].mean() - .025
+    assert result.starless[92*scale, 164*scale].min() > .85
+    for cx, cy in [(177, 90), (515, 90)]:
+        assert result.stars_rgb[cy*scale, cx*scale].max() > .16
+        assert np.min(np.linalg.norm(result.peak_xy - np.array([cx, cy])*scale, axis=1)) < 1.
+    np.testing.assert_allclose(result.starless + result.stars_rgb, rgb, atol=1.e-6)
+
+
+def test_reflection_cluster_and_lights_share_depth_behind_dust():
+    scene = _scene()
+    photo = np.full_like(scene.starless_working, [.24, .52, .82])
+    stars = replace(scene.stars, positions=np.array([[-.34, .10, .12], [.38, -.15, .18]], "f"),
+                    radii=np.full(2, .32, "f"), source_codes=np.zeros(2, "uint8"))
+    scene = replace(scene, starless_working=photo, resolved_target_type="reflection",
+                    stars=stars, _reflection_source=(stars, None))
+    fitted = p._scene_for_camera(scene, "cloud_immersion")
+    home = default_camera_z()
+    grid = fitted.volume.local_volume
+    points = fitted.stars.positions
+    uv = points[:, :2] / (1 - points[:, 2:] / home)
+    np.testing.assert_allclose(uv, stars.positions[:, :2] / (1 - stars.positions[:, 2:] / home), atol=1.e-6)
+    h, w = grid.reference.shape[:2]
+    x, y = ((uv / [scene.aspect, -1] + 1) * [w/2, h/2]).astype(int).T
+    assert np.all(points[:, 2] < grid.reference[y, x, 3])
+    lamps = grid.illumination.sources
+    assert {lamp.xyz for lamp in lamps} == set(map(tuple, points))
+
+
+def test_asymmetric_halo_does_not_pull_star_off_its_saturated_center():
+    from deepskycraft.star_separation import _saturated_cores
+
+    y, x = np.indices((320, 360))
+    photo = np.full((320, 360, 3), .20, 'f')
+    photo[(x-139)**2 + (y-168)**2 < 14**2] = .93
+    photo[(x-136)**2 + (y-170)**2 < 8**2] = 1.
+    peaks, _ = _saturated_cores(photo, np.empty((0, 2), 'f'), np.empty(0, 'f'))
+    np.testing.assert_allclose(peaks, [[136, 170]], atol=.1)
+
+
+def test_reflection_fit_does_not_move_catalogue_stars_or_unrelated_faint_stars():
+    from deepskycraft.cloud_drift import reflection_members
+
+    scene = _scene()
+    stars = replace(scene.stars, radii=np.array([.001, .35], "f"))
+    grid = np.full((32, 48, 4), [.42, .95, 1.65, .12], "f")
+    moved, _ = reflection_members(stars, None, scene.volume, grid)
+    np.testing.assert_array_equal(moved.positions, stars.positions)
+    np.testing.assert_array_equal(moved.radii, stars.radii)
